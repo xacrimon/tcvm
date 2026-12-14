@@ -238,6 +238,28 @@ fn a_raising_exit_counts_toward_nothing() {
     }
 }
 
+/// A loop region holds its loop and those inside it: one entered at an
+/// inner loop leaves where that loop ends, and the loops around compile
+/// their own, which enter it the ordinary way. Reached from the inner
+/// loop's entry, they would enter it twice (irreducible).
+#[test]
+fn a_loop_region_is_its_loop() {
+    let src = "local s = 0
+        for y = 1, 30 do
+          for x = 1, 30 do
+            for i = 1, 20 do s = s + (i * x + y) % 7 end
+          end
+        end
+        return tostring(s)";
+    assert_eq!(result(src, true), "53838");
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit failed unsupported"), 0, "{stats}");
+        assert_eq!(count(&stats, "jit compiled FORLOOP_I"), 3, "{stats}");
+        assert!(count(&stats, "jit exit Leave") > 0, "{stats}");
+    }
+}
+
 /// The cold calls (`Barrier`'s, the nil walk's `Index`, `BoxInt`) go
 /// through stubs that keep every register but the result's: twelve values
 /// live across each, more than the callee-saved registers, keep theirs.

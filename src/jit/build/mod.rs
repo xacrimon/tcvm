@@ -59,9 +59,9 @@ impl Spec {
     }
 }
 
-/// A loop of the region's control flow, which is the function's from the
-/// region's entry: a loop region's entry heads everything that comes back
-/// to it.
+/// A loop of the region's control flow: the function's for a function
+/// region; for a loop region, its loop's and those inside it, entered at
+/// the region's entry.
 struct RLoop {
     header: u32,
     parent: Option<usize>,
@@ -89,6 +89,9 @@ struct Builder<'a, 'gc> {
     heads: Vec<Option<usize>>,
     /// The graph block forward edges into a bytecode block enter.
     blocks: Vec<Block>,
+    /// A loop region's blocks: those of the loop holding its entry. A block
+    /// it reaches outside them only leaves (`ExitTag::Leave`).
+    within: Option<Vec<bool>>,
     /// The bytecode block and instruction being emitted.
     bb: u32,
     pc: u32,
@@ -113,7 +116,13 @@ pub(crate) fn build<'gc>(
 ) -> (Vec<crate::env::Shape<'gc>>, Vec<Bc>) {
     let nb = cfg.blocks.len();
     let root = cfg.block_of[entry_pc as usize];
-    let (rpo, order) = cfg::rpo_of(&cfg.blocks, root);
+    // The loops around a loop region's own have entries of their own, which
+    // enter it the ordinary way: reached from here, they would enter it twice.
+    let within = (cfg.code[entry_pc as usize].op() != Bc::FUNC)
+        .then(|| cfg.loop_of[root as usize])
+        .flatten()
+        .map(|l| cfg.loops[l].body.clone());
+    let (rpo, order) = cfg::rpo_of(&cfg.blocks, root, within.as_deref());
     let mut b = Builder {
         e,
         pool,
@@ -124,6 +133,7 @@ pub(crate) fn build<'gc>(
         loop_of: vec![None; nb],
         heads: vec![None; nb],
         blocks: Vec::new(),
+        within,
         bb: root,
         pc: entry_pc,
         state: Val::NONE,
@@ -182,6 +192,9 @@ impl Builder<'_, '_> {
             }
         }
         for &b in rpo {
+            if self.leaves(b) {
+                continue;
+            }
             for &h in &blocks[b as usize].succs {
                 if order[h as usize] > order[b as usize] {
                     continue;
@@ -359,6 +372,11 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// Whether bytecode block `bb` is outside a loop region's loop.
+    fn leaves(&self, bb: u32) -> bool {
+        self.within.as_ref().is_some_and(|w| !w[bb as usize])
+    }
+
     fn ir_loop(&self, bb: u32) -> Loop {
         self.loop_of[bb as usize].map_or(Loop::NONE, |l| self.loops[l].ir)
     }
@@ -386,6 +404,9 @@ impl Builder<'_, '_> {
             }
         } else {
             self.join(start, outer);
+        }
+        if self.leaves(bb) {
+            return self.deopt(ExitTag::Leave);
         }
         if let Some(l) = head {
             // The loop's entry state, for what moves in front of it.

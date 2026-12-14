@@ -168,10 +168,13 @@ pub(crate) enum ExitTag {
     /// otherwise compiled: nothing to learn, and taken now and then for a
     /// program's whole life, so it counts toward nothing.
     Rare,
+    /// Out of a loop region's loop, by design: the interpreter goes on, and
+    /// the loops around have entries of their own.
+    Leave,
 }
 
 impl ExitTag {
-    const ALL: [ExitTag; 16] = [
+    const ALL: [ExitTag; 17] = [
         ExitTag::Type,
         ExitTag::Overflow,
         ExitTag::NeverRan,
@@ -188,6 +191,7 @@ impl ExitTag {
         ExitTag::ArgCmp,
         ExitTag::OtherResult,
         ExitTag::Rare,
+        ExitTag::Leave,
     ];
 
     pub(crate) fn of(bits: u16) -> ExitTag {

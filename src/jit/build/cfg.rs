@@ -498,7 +498,7 @@ impl Cfg {
         }
 
         // Dominators from pc 0.
-        let (rpo, order) = rpo_of(&blocks, 0);
+        let (rpo, order) = rpo_of(&blocks, 0, None);
         let mut idom = vec![u32::MAX; nb];
         idom[0] = 0;
         let mut changed = true;
@@ -659,15 +659,23 @@ impl Cfg {
 }
 
 /// RPO of the blocks reachable from `entry`, and each block's position in it
-/// (`usize::MAX` when unreachable).
-pub(crate) fn rpo_of(blocks: &[BcBlock], entry: u32) -> (Vec<u32>, Vec<usize>) {
+/// (`usize::MAX` when unreachable). Where `within` is given, a block outside
+/// it is reached but its successors are not followed.
+pub(crate) fn rpo_of(
+    blocks: &[BcBlock],
+    entry: u32,
+    within: Option<&[bool]>,
+) -> (Vec<u32>, Vec<usize>) {
     let n = blocks.len();
     let mut seen = vec![false; n];
     let mut post = Vec::new();
     let mut stack: Vec<(u32, usize)> = vec![(entry, 0)];
     seen[entry as usize] = true;
     while let Some(&mut (b, ref mut i)) = stack.last_mut() {
-        let succs = &blocks[b as usize].succs;
+        let succs = match within {
+            Some(w) if !w[b as usize] => &[][..],
+            _ => &blocks[b as usize].succs[..],
+        };
         if *i < succs.len() {
             let s = succs[*i];
             *i += 1;

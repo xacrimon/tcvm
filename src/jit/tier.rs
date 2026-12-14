@@ -705,8 +705,8 @@ fn on_exit<'gc>(
             .is_some_and(|t| !ctx.mm_of(t, crate::env::MetamethodBits::INDEX).is_nil());
     // A `Before` exit's operands are in their home slots or its blame; the
     // other kinds follow a completed instruction and have no failed guard,
-    // as a lazy exit has none.
-    if kind == ExitKind::Before && e.tag != ExitTag::Lazy && !missed {
+    // as a lazy exit and a loop region's leave have none.
+    if kind == ExitKind::Before && !matches!(e.tag, ExitTag::Lazy | ExitTag::Leave) && !missed {
         let extra = match e.tag {
             ExitTag::Overflow => crate::jit::feedback::OVERFLOW,
             ExitTag::Mm => crate::jit::feedback::MM,
