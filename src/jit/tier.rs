@@ -219,7 +219,10 @@ handler! {
             tail!(crate::vm::dispatch::gc_park, pc = resume, insn = Slot::from_raw(0), closure = Slot::closure(closure))
         }
         let mut word = unsafe { *resume };
-        if word.is_jit_word() {
+        // A leave lands outside its region's loop, so an entry there is
+        // another region's (the loop around): enter it. Any other exit may
+        // land on its own entry, which would take the exit again.
+        if word.is_jit_word() && e.tag != crate::jit::ir::ops::ExitTag::Leave {
             word = original_of(closure.proto, word);
         }
         pc = unsafe { resume.add(1) };

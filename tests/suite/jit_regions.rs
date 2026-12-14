@@ -260,6 +260,31 @@ fn a_loop_region_is_its_loop() {
     }
 }
 
+/// An inner loop's region leaves onto the outer loop's entry, which the
+/// exit enters. Run as the original instruction, the outer loop would stay
+/// interpreted in every call after the one it compiled in, leaving the
+/// inner region once per outer iteration (1,903 leaves here). `g` itself
+/// never gets hot, so its loops are entered from the interpreter.
+#[test]
+fn a_leave_enters_the_region_it_lands_on() {
+    let src = "local function g(s, m)
+          for a = 1, m do
+            for i = 1, 3 do s = s + i end
+          end
+          return s
+        end
+        local s = 0
+        for k = 1, 20 do s = g(s, 100) end
+        return tostring(s)";
+    assert_eq!(result(src, true), "12000");
+    let stats = compiles_hot(src, false, u16::MAX, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit compiled FORLOOP_I"), 2, "{stats}");
+        assert_eq!(count(&stats, "jit compiled FUNC"), 0, "{stats}");
+        assert!(count(&stats, "jit exit Leave") <= 60, "{stats}");
+    }
+}
+
 /// The cold calls (`Barrier`'s, the nil walk's `Index`, `BoxInt`) go
 /// through stubs that keep every register but the result's: twelve values
 /// live across each, more than the callee-saved registers, keep theirs.
