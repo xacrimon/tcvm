@@ -308,9 +308,9 @@ impl Emitter {
         }
         if is(ArithKind::IDiv) {
             // A zero divisor raises, in the interpreter.
-            exits(self, DivFloor, ExitTag::Slow)
+            exits(self, DivFloor, ExitTag::Raises)
         } else if is(ArithKind::Mod) {
-            exits(self, ModFloor, ExitTag::Slow)
+            exits(self, ModFloor, ExitTag::Raises)
         } else if is(ArithKind::BAnd) {
             self.op2(And, rep, x, y)
         } else if is(ArithKind::BOr) {
@@ -519,7 +519,7 @@ impl Emitter {
             (false, FLOAT) => {
                 let x = e.as_f64(kind, p, s);
                 // No integer value: the interpreter raises.
-                let tag = ExitTag::Slow as u16;
+                let tag = ExitTag::Raises as u16;
                 e.emit(Op::FToLExact, Rep::I64, tag, x.0, s.fs.0, 0)
             }
             (false, _) => e.as_int(kind, p, s),

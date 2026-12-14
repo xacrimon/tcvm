@@ -212,7 +212,7 @@ fn checked_and_floor_rules() {
         t.emit(AddOvf, Rep::I32, ExitTag::Overflow as u16, x, t.k(1), other),
         s
     );
-    let floor = |op, a, b| t.ki(t.exiting(op, Rep::I32, ExitTag::Slow, t.k(a), t.k(b)));
+    let floor = |op, a, b| t.ki(t.exiting(op, Rep::I32, ExitTag::Raises, t.k(a), t.k(b)));
     assert_eq!(floor(DivFloor, -7, 2), Some(-4));
     assert_eq!(floor(DivFloor, 7, -2), Some(-4));
     assert_eq!(floor(DivFloor, -7, -2), Some(3));
@@ -223,11 +223,11 @@ fn checked_and_floor_rules() {
     assert_eq!(floor(ModFloor, 6, -2), Some(0));
     assert_eq!(floor(DivFloor, 1, 0), None);
     assert_eq!(floor(DivFloor, i32::MIN, -1), None);
-    let q = t.exiting(DivFloor, Rep::I32, ExitTag::Slow, x, t.k(8));
-    let r = t.exiting(ModFloor, Rep::I32, ExitTag::Slow, x, t.k(8));
+    let q = t.exiting(DivFloor, Rep::I32, ExitTag::Raises, x, t.k(8));
+    let r = t.exiting(ModFloor, Rep::I32, ExitTag::Raises, x, t.k(8));
     assert_eq!((t.op(q), t.op(r)), (Sar, And));
     assert_eq!(
-        t.op(t.exiting(DivFloor, Rep::I32, ExitTag::Slow, x, t.k(-1))),
+        t.op(t.exiting(DivFloor, Rep::I32, ExitTag::Raises, x, t.k(-1))),
         NegOvf
     );
     t.done();
@@ -1480,7 +1480,7 @@ mod lengths_and_loops {
             (TypeSet::SMALL, BoxI32, Select)
         );
         assert_eq!(count(&t, SDiv), 1);
-        let slow = |i: &&Inst| i.op == Guard && i.aux == ExitTag::Slow as u16;
+        let slow = |i: &&Inst| i.op == Guard && i.aux == ExitTag::Raises as u16;
         assert_eq!(t.e().g.insts.iter().filter(slow).count(), 1);
         t.done();
         // A float loop: what is known a small integer converts, the rest

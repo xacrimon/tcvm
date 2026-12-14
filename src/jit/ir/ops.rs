@@ -127,8 +127,9 @@ pub(crate) enum ExitTag {
     NeverRan,
     /// An operation compiled as a deopt: no recompile changes it.
     Unsupported,
-    /// An operand the interpreter raises on, or its slow path.
-    Slow,
+    /// An operand the interpreter raises on: nothing to learn and nothing
+    /// to give up.
+    Raises,
     /// A collector check: leaves through `Exit::Gc`, then resumes.
     Gc,
     /// A table's shape is not the one compiled for.
@@ -151,7 +152,7 @@ pub(crate) enum ExitTag {
     Lazy,
     /// A guard on a builtin's arguments, at its CALL: the exit takes an
     /// argument the builtin raises on (no number, no string) to the
-    /// interpreter as `Slow` does, recording and counting nothing; any other
+    /// interpreter as `Raises` does, recording and counting nothing; any other
     /// kind is a `Type` exit. One exit for both, which compiled code cannot
     /// tell apart at a guard that covers some numbers.
     Arg,
@@ -163,15 +164,19 @@ pub(crate) enum ExitTag {
     /// the call's feedback never saw one (`floor` without an integer,
     /// `string.byte` out of range): the exit records `OTHER_RESULT`.
     OtherResult,
+    /// A path compiled as an exit because it is rare, inside an op that is
+    /// otherwise compiled: nothing to learn, and taken now and then for a
+    /// program's whole life, so it counts toward nothing.
+    Rare,
 }
 
 impl ExitTag {
-    const ALL: [ExitTag; 15] = [
+    const ALL: [ExitTag; 16] = [
         ExitTag::Type,
         ExitTag::Overflow,
         ExitTag::NeverRan,
         ExitTag::Unsupported,
-        ExitTag::Slow,
+        ExitTag::Raises,
         ExitTag::Gc,
         ExitTag::Shape,
         ExitTag::Const,
@@ -182,6 +187,7 @@ impl ExitTag {
         ExitTag::Arg,
         ExitTag::ArgCmp,
         ExitTag::OtherResult,
+        ExitTag::Rare,
     ];
 
     pub(crate) fn of(bits: u16) -> ExitTag {

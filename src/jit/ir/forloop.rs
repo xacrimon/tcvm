@@ -55,7 +55,7 @@ impl Emitter {
                 self.cmp(Op::FCmp, Cc::Ne, st, zero)
             }
         };
-        let (rep, tag) = (self.g.rep(st), ExitTag::Slow as u16);
+        let (rep, tag) = (self.g.rep(st), ExitTag::Raises as u16);
         self.emit(Op::Guard, rep, tag, moves.0, fs.0, st.0)
     }
 

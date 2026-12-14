@@ -199,6 +199,45 @@ fn boxes_outside_loops_are_collected() {
     assert!(collections > 8, "{collections} collections");
 }
 
+/// An exit at an instruction the compiler has no code for recompiles
+/// nothing: one taken `EXIT_HOT << MAX_RETRIES` (640) times gives its entry
+/// up.
+#[test]
+fn a_hot_unsupported_exit_gives_up_without_compiling() {
+    let src = "local function f(x) return x + 1 end
+        local s = 0
+        for i = 1, 2000 do
+          s = s + i % 7
+          if i % 2 == 0 then s = f(s) end
+        end
+        return tostring(s)";
+    assert_eq!(result(src, true), "7000");
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit exit Unsupported"), 640, "{stats}");
+        assert_eq!(count(&stats, "jit blacklisted"), 1, "{stats}");
+        assert_eq!(count(&stats, "jit recompiled"), 0, "{stats}");
+    }
+}
+
+/// An exit where the interpreter raises counts toward nothing: the region
+/// stays, however often it is taken.
+#[test]
+fn a_raising_exit_counts_toward_nothing() {
+    let src = "local function g(a, b) return a // b end
+        local n = 0
+        for i = 1, 100 do n = n + g(i, 1) end
+        for i = 1, 300 do if not pcall(g, i, 0) then n = n + 1 end end
+        return tostring(n)";
+    assert_eq!(result(src, true), "5350");
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit exit Raises"), 300, "{stats}");
+        assert_eq!(count(&stats, "jit blacklisted"), 0, "{stats}");
+        assert_eq!(count(&stats, "jit recompiled"), 0, "{stats}");
+    }
+}
+
 /// The cold calls (`Barrier`'s, the nil walk's `Index`, `BoxInt`) go
 /// through stubs that keep every register but the result's: twelve values
 /// live across each, more than the callee-saved registers, keep theirs.

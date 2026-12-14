@@ -754,14 +754,8 @@ fn on_exit<'gc>(
     if region.retired.get() {
         return;
     }
-    if e.tag == ExitTag::NeverRan && n == 1 {
-        request_recompile(ctx, region_closure, region, true);
-    // An instruction the compiler has no code for leaves every time, and a
-    // slow path that is hot is no slow path: the region is compiled again
-    // like one that learns nothing, until the entry is given up.
-    } else if (e.tag.widenable() || matches!(e.tag, ExitTag::Unsupported | ExitTag::Slow))
-        && n == region.exit_hot.get()
-    {
+    let hot = n == region.exit_hot.get();
+    let hot_log = || {
         log(ctx, || {
             format!(
                 "hot exit {}:{} pc{} ({:?}) of the region at pc{}",
@@ -771,14 +765,52 @@ fn on_exit<'gc>(
                 e.tag,
                 region.entry_pc
             )
-        });
+        })
+    };
+    if e.tag == ExitTag::NeverRan && n == 1 {
+        request_recompile(ctx, region_closure, region, true);
+    } else if e.tag.widenable() && hot {
+        hot_log();
         // Feedback only grows (kinds, the overflow, misses and metamethod
         // bits, shapes up to `MAX_SHAPES + 1`), so a recompile that learns
         // some is outside the budget, as the never-executed rule's are.
         let learned =
             missed || exit_seen(site_proto(region, e, closure), e.site().unwrap_or(pc)) != e.seen;
         request_recompile(ctx, region_closure, region, learned);
+    // An instruction the compiler has no code for leaves every time, and no
+    // recompile changes that: past the takings the retry budget allows one
+    // exit, the entry is given up. Its own count, so that the widenable
+    // exits' threshold and budget stay theirs.
+    } else if e.tag == ExitTag::Unsupported && n == EXIT_HOT << MAX_RETRIES {
+        hot_log();
+        give_up(ctx, region_closure, region);
     }
+}
+
+/// Blacklist the entry whose current region is `region`, as a recompile
+/// past its budget does.
+fn give_up<'gc>(ctx: Context<'gc>, closure: LuaFn<'gc>, region: &Region<'gc>) {
+    let Some(state) = closure.proto.jit.get() else {
+        return;
+    };
+    let mut st = state.borrow_mut(ctx.mutation());
+    let me = region as *const Region<'gc>;
+    let Some(ei) = st.entries.iter().position(|e| {
+        e.region.is_some_and(|r| Gc::as_ptr(r) == me) && e.state == EntryState::Compiled
+    }) else {
+        return;
+    };
+    let e = st.entries.remove(ei);
+    retire_entry(ctx, closure, &mut st, &e);
+    st.refused.push(e.pc);
+    stat(ctx, || "jit blacklisted".into());
+    log(ctx, || {
+        format!(
+            "blacklisted {} pc{}",
+            crate::jit::compile::chunk_name(closure),
+            e.pc
+        )
+    });
 }
 
 /// The function whose pc `e.site` is: `closure`'s unless the exit moved out
