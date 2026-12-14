@@ -176,6 +176,9 @@ mops! {
     // A C call of the helper in the immediate: the list is its result, if
     // used, and its operands.
     Call      [IMM START LEN]  CArgs CallerSaved Fall false false;
+    // The same through the helper's stub (`abi::cold_address`), which keeps
+    // every register but the result's, defined whenever there is one.
+    CallCold  [IMM START LEN]  CArgs None Fall false false;
     // Return `imm >> 8` results from `R[imm & 0xff..]`.
     Ret       [IMM NO NO]      None None Fall false true;
 }
@@ -285,5 +288,35 @@ mod tests {
         assert!(!clob(1).contains(preg_float(0)) && clob(1).contains(preg_int(0)));
         assert!(clob(2).contains(preg_float(0)) && clob(2).contains(preg_int(0)));
         assert_eq!(clob(0), crate::jit::backend::reg::PRegSet::empty());
+    }
+
+    /// A cold call's operands are a call's; it clobbers nothing, its
+    /// result being a definition.
+    #[test]
+    fn a_cold_call_is_a_call_that_clobbers_nothing() {
+        let abi = c_abi();
+        let mut v = VCode::new(&ROWS);
+        let i: Vec<VReg> = (0..3).map(|_| v.new_vreg(RegClass::Int)).collect();
+        let f = v.new_vreg(RegClass::Float);
+        let n = |r: VReg| r.vreg() as u32;
+        for op in [MOp::Call, MOp::CallCold] {
+            let at = v.pool.len() as u32;
+            v.pool.extend([i[0], i[1], f, i[2]].map(n));
+            v.push(rec(op, 1, [7, at, 4]));
+            let at = v.pool.len() as u32;
+            v.pool.extend([i[1], i[2]].map(n));
+            v.push(rec(op, 0, [7, at, 2]));
+        }
+        let ops = |k: usize| -> Vec<Operand> {
+            (0..v.operands_of(k).1)
+                .map(|o| v.operand(&abi, k, o))
+                .collect()
+        };
+        assert_eq!(ops(0), ops(2));
+        assert_eq!(ops(1), ops(3));
+        let clob = |k| v.inst_clobbers(&abi, crate::jit::backend::reg::Inst::new(k));
+        assert!(clob(0).contains(preg_int(1)));
+        assert_eq!(clob(2), crate::jit::backend::reg::PRegSet::empty());
+        assert_eq!(clob(3), crate::jit::backend::reg::PRegSet::empty());
     }
 }

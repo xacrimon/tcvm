@@ -199,6 +199,49 @@ fn boxes_outside_loops_are_collected() {
     assert!(collections > 8, "{collections} collections");
 }
 
+/// The cold calls (`Barrier`'s, the nil walk's `Index`, `BoxInt`) go
+/// through stubs that keep every register but the result's: twelve values
+/// live across each, more than the callee-saved registers, keep theirs.
+#[test]
+fn cold_calls_keep_registers() {
+    let mix = "
+          a = a + b; b = b + c; c = c + d; d = d + e; e = e + f; f = f + g
+          g = g + h; h = h + k; k = k + l; l = l + m; m = m + n; n = n + i
+          a = a % 1000; b = b % 1000; c = c % 1000; d = d % 1000; e = e % 1000; f = f % 1000
+          g = g % 1000; h = h % 1000; k = k % 1000; l = l % 1000; m = m % 1000; n = n % 1000";
+    let src = format!(
+        "local a, b, c, d, e, f, g, h, k, l, m, n = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+        -- The garbage brings collections, after each of which `t` is black
+        -- and the store of a table into it takes the barrier.
+        local t, o = {{x = 0}}, {{}}
+        for i = 1, 20000 do
+          t.x = o
+          local junk = {{i, i, i, i, i, i, i, i}}
+          {mix}
+        end
+        local q = setmetatable({{y = 0}}, {{__index = {{y = 100}}}})
+        local s = 0
+        for i = 1, 300 do
+          if i % 3 == 0 then q.y = nil else q.y = i end
+          s = s + q.y
+          {mix}
+        end
+        local big, x = {{}}, 0x100000000
+        for i = 1, 300 do
+          x = x + i
+          big[i % 4 + 1] = x
+          {mix}
+        end
+        return table.concat({{a, b, c, d, e, f, g, h, k, l, m, n, s, big[1], big[2], big[3], big[4]}}, ' ')"
+    );
+    compiles_at_first_count(&src, false);
+    assert_eq!(
+        result(&src, true),
+        "486 72 578 424 30 701 597 828 579 60 111 312 40000 \
+         4295012446 4295011549 4295011847 4295012146"
+    );
+}
+
 /// Compares of operands nothing types run inline in the handler's order,
 /// then the helpers, which fail to the interpreter for metamethods and
 /// errors.

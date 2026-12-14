@@ -66,7 +66,7 @@ mod aarch64 {
         OrrRR AndImm AndWide OrrImm OrrWide TstImm TstWide AddRR SubRR MulRR \
         AddImm SubImm AddsRR SubsRR AddsImm SubsImm CmpRR CmpImm CmnImm CmpSxtw \
         Fcmp LslRR LsrRR AsrRR LslImm LsrImm AsrImm Smull Scvtf Fcvtzs FmovToGpr FmovFromGpr FAdd FSub \
-        FMul FDiv B BCond BCondExit BExit Call Ret";
+        FMul FDiv B BCond BCondExit BExit Call CallCold Ret";
 
     #[test]
     fn machine_opcodes_are_the_listed_ones() {

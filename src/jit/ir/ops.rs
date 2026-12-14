@@ -795,6 +795,10 @@ macro_rules! helpers {
 
 // name, context, whether an immediate follows it, (operands), result, its
 // fact, [reads] [writes] [flags].
+// Every row is a plain helper: it runs inside `Lua::enter`'s mutation and
+// calls no Lua, and only `&mut Arena` collects, which `Lua::collect_debt`
+// takes between `enter`s. So none collects, allocating or not, and a call
+// keeps no site map.
 // A `Val` result is `HELPER_FAIL_VAL` where the interpreter must run the
 // instruction. The immediates are their callers': an `ArithKind`, registers,
 // a prototype's index.

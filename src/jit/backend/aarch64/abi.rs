@@ -355,6 +355,144 @@ pub(crate) unsafe extern "C" fn call_miss() {
     )
 }
 
+/// A cold helper call's stub (`MOp::CallCold`): the helper with every
+/// allocatable caller-saved register kept (x0-x15, d0-d7, d16-d30) but the
+/// result's. No CFI: a plain helper is `extern "C"`, so nothing unwinds
+/// through it.
+macro_rules! cold_stub {
+    ($name:ident, $target:path, $first:literal) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "stp x29, x30, [sp, #-336]!",
+                "mov x29, sp",
+                "stp x0, x1, [sp, #16]",
+                "stp x2, x3, [sp, #32]",
+                "stp x4, x5, [sp, #48]",
+                "stp x6, x7, [sp, #64]",
+                "stp x8, x9, [sp, #80]",
+                "stp x10, x11, [sp, #96]",
+                "stp x12, x13, [sp, #112]",
+                "stp x14, x15, [sp, #128]",
+                "stp d0, d1, [sp, #144]",
+                "stp d2, d3, [sp, #160]",
+                "stp d4, d5, [sp, #176]",
+                "stp d6, d7, [sp, #192]",
+                "stp d16, d17, [sp, #208]",
+                "stp d18, d19, [sp, #224]",
+                "stp d20, d21, [sp, #240]",
+                "stp d22, d23, [sp, #256]",
+                "stp d24, d25, [sp, #272]",
+                "stp d26, d27, [sp, #288]",
+                "stp d28, d29, [sp, #304]",
+                "str d30, [sp, #320]",
+                "bl {target}",
+                $first,
+                "ldp x2, x3, [sp, #32]",
+                "ldp x4, x5, [sp, #48]",
+                "ldp x6, x7, [sp, #64]",
+                "ldp x8, x9, [sp, #80]",
+                "ldp x10, x11, [sp, #96]",
+                "ldp x12, x13, [sp, #112]",
+                "ldp x14, x15, [sp, #128]",
+                "ldp d0, d1, [sp, #144]",
+                "ldp d2, d3, [sp, #160]",
+                "ldp d4, d5, [sp, #176]",
+                "ldp d6, d7, [sp, #192]",
+                "ldp d16, d17, [sp, #208]",
+                "ldp d18, d19, [sp, #224]",
+                "ldp d20, d21, [sp, #240]",
+                "ldp d22, d23, [sp, #256]",
+                "ldp d24, d25, [sp, #272]",
+                "ldp d26, d27, [sp, #288]",
+                "ldp d28, d29, [sp, #304]",
+                "ldr d30, [sp, #320]",
+                "ldp x29, x30, [sp], #336",
+                "ret",
+                target = sym $target,
+            )
+        }
+    };
+}
+
+// The first restore: x0 and x1 for a helper without a result, x1 alone
+// past an integer result in x0.
+cold_stub!(
+    cold_barrier,
+    crate::jit::helpers::jit_barrier,
+    "ldp x0, x1, [sp, #16]"
+);
+cold_stub!(
+    cold_box_int,
+    crate::jit::helpers::jit_box_i64,
+    "ldr x1, [sp, #24]"
+);
+cold_stub!(
+    cold_index,
+    crate::jit::helpers::jit_index,
+    "ldr x1, [sp, #24]"
+);
+
+/// The stub a cold call of `h` goes through: only the helpers a cold arm
+/// calls have one.
+pub(crate) fn cold_address(h: crate::jit::ir::ops::Helper) -> usize {
+    use crate::jit::ir::ops::Helper as H;
+    let p: unsafe extern "C" fn() = match h {
+        H::Barrier => cold_barrier,
+        H::BoxInt => cold_box_int,
+        H::Index => cold_index,
+        H::FMod
+        | H::Sin
+        | H::Cos
+        | H::Tan
+        | H::Asin
+        | H::Acos
+        | H::Exp
+        | H::Log
+        | H::Log2
+        | H::Log10
+        | H::Pow
+        | H::Atan2
+        | H::LibmFmod
+        | H::ArithCoerce
+        | H::Unm
+        | H::BNot
+        | H::Len
+        | H::Concat
+        | H::UpvalBarrier
+        | H::Closure
+        | H::ClosureOf
+        | H::Close
+        | H::NewTable
+        | H::SetList
+        | H::VarargGet
+        | H::VarargTable
+        | H::TforNext
+        | H::TforIpairs
+        | H::TopArgs
+        | H::VarargAll
+        | H::Mm
+        | H::IndexFn
+        | H::NewIndexFn
+        | H::GetStr
+        | H::SetStr
+        | H::NewIndex
+        | H::Type
+        | H::GetMetatable
+        | H::SetMetatable
+        | H::RawGet
+        | H::RawSet
+        | H::RawLen
+        | H::ToString
+        | H::ToNumber
+        | H::StrSub
+        | H::StrByte
+        | H::TInsert
+        | H::TRemove => crate::jit::bug!("no cold stub for {h:?}"),
+    };
+    p as usize
+}
+
 /// The address handlers in a level return to: past `level_return`'s `nop`.
 pub(crate) fn level_return_addr() -> usize {
     level_return as *const () as usize + 4

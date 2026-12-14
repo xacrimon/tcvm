@@ -5,7 +5,7 @@
 
 use super::Em;
 use crate::env::value::NIL;
-use crate::jit::backend::aarch64::abi::{BASE, INSN, PC, THREAD};
+use crate::jit::backend::aarch64::abi::{self, BASE, INSN, PC, THREAD};
 use crate::jit::backend::aarch64::asm::{self, Cond, Extend, FP, Gpr, LR, Label, SP};
 use crate::jit::backend::aarch64::inst::{MOp, Sz};
 use crate::jit::bug;
@@ -152,6 +152,7 @@ impl Em<'_> {
             }
             MOp::BExit => self.a.b(self.exit_labels[imm as usize]),
             MOp::Call => (self.a).bl_far(crate::jit::helpers::address(Helper::of(imm as u16))),
+            MOp::CallCold => (self.a).bl_far(abi::cold_address(Helper::of(imm as u16))),
             MOp::Ret => {
                 // To a compiled caller, or to `level_land` for a frame
                 // dispatch entered.

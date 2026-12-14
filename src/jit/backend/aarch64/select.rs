@@ -16,7 +16,7 @@ use crate::jit::compile::Bail;
 use crate::jit::ir::fields::Field;
 use crate::jit::ir::ops::{Cc, ExitKind, ExitTag, Heaps, Helper, Op};
 use crate::jit::ir::types::Rep;
-use crate::jit::ir::{Block, Graph, HOME, Pool, Val};
+use crate::jit::ir::{Block, BlockFlags, Graph, HOME, Pool, Val};
 use crate::jit::region::SRep;
 
 const NONE: u32 = u32::MAX;
@@ -597,8 +597,18 @@ impl Sel<'_> {
             CallHelper => {
                 // The list: the result if anything reads it, then the
                 // operands, which the row fixes to the argument registers.
+                // In cold code, through the helper's stub, which keeps every
+                // register but the result's: a result is defined there even
+                // unread, for the allocator to see that register change.
+                let cold = self.g.block(here).flags.contains(BlockFlags::COLD);
+                let op = if cold { MOp::CallCold } else { MOp::Call };
                 let first = self.out.vcode.pool.len() as u32;
-                let d = self.def(v);
+                let returns = Helper::of(i.aux).info().ret != Rep::None;
+                let d = if cold && returns {
+                    Some(self.fresh(v))
+                } else {
+                    self.def(v)
+                };
                 if let Some(d) = d {
                     self.out.vcode.pool.push(d.vreg() as u32);
                 }
@@ -607,7 +617,7 @@ impl Sel<'_> {
                     self.out.vcode.pool.push(x.vreg() as u32);
                 }
                 let n = self.out.vcode.pool.len() as u32 - first;
-                self.push(MOp::Call, Sz::X, Cond::Eq, &[], &[i.aux as u32, first, n]);
+                self.push(op, Sz::X, Cond::Eq, &[], &[i.aux as u32, first, n]);
                 self.s.insts.last_mut().unwrap().n = d.is_some() as u8;
             }
             BoxI32 => {

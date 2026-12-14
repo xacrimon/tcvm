@@ -169,10 +169,6 @@ pub(crate) struct JitRuntime {
     pub(crate) exit_regs: *mut u64,
     exit_regs_buf: Box<[Cell<u64>; EXIT_REGS]>,
     pub(crate) config: JitConfig,
-    /// The cold-arm trampolines made so far: (helper, its entry). Their code
-    /// is freed before the allocator below.
-    trampolines: RefCell<Vec<(usize, usize)>>,
-    trampoline_code: RefCell<Vec<crate::jit::backend::alloc::CodeBlock>>,
     code: RefCell<Option<std::rc::Rc<crate::jit::backend::alloc::CodeAllocator>>>,
     /// The register allocator, its buffers kept from compile to compile.
     pub(crate) ra: RefCell<crate::jit::backend::ra::Ctx>,
@@ -216,8 +212,6 @@ impl JitRuntime {
             exit_regs,
             exit_regs_buf,
             config,
-            trampolines: RefCell::new(Vec::new()),
-            trampoline_code: RefCell::new(Vec::new()),
             code: RefCell::new(None),
             ra: RefCell::new(crate::jit::backend::ra::Ctx::new(
                 crate::jit::backend::target::abi::ra_env(),
