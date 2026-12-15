@@ -67,6 +67,7 @@ mod os_clock;
 mod os_date;
 mod os_exit;
 mod pcall;
+mod require;
 mod return_multires;
 mod send_lua;
 mod shapes;

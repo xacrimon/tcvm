@@ -7,8 +7,8 @@ use crate::common::ok;
 fn stubs_raise() {
     assert_eq!(
         ok("local out = {}
-            for _, name in ipairs{'debug.getinfo', 'debug.sethook', 'require',
-                                  'package.searchpath', 'os.execute', 'io.popen',
+            for _, name in ipairs{'debug.getinfo', 'debug.sethook',
+                                  'os.execute', 'io.popen',
                                   'string.dump'} do
                 local f = load('return ' .. name)()
                 local ok, e = pcall(f)
@@ -17,8 +17,6 @@ fn stubs_raise() {
             return table.concat(out, '\\n')"),
         "false debug.getinfo is not implemented\n\
          false debug.sethook is not implemented\n\
-         false require is not implemented\n\
-         false package.searchpath is not implemented\n\
          false os.execute is not implemented\n\
          false io.popen is not implemented\n\
          false string.dump is not implemented"

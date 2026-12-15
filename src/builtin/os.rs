@@ -68,8 +68,7 @@ pub fn load<'gc>(ctx: Context<'gc>) {
     );
     util::set_not_implemented(ctx, lib, "os", &["execute", "setlocale"]);
 
-    let lib_name = Value::string(LuaString::new(ctx, b"os"));
-    ctx.globals().raw_set(ctx, lib_name, Value::table(lib));
+    util::register_lib(ctx, b"os", lib);
 }
 
 /// `clock()` — process CPU time in seconds, straight from C `clock()` like

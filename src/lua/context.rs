@@ -149,6 +149,15 @@ impl<'gc> Context<'gc> {
         self.state.globals
     }
 
+    pub(crate) fn loaded(self) -> Table<'gc> {
+        self.state.loaded
+    }
+
+    #[cfg(feature = "lib-package")]
+    pub(crate) fn preload(self) -> Table<'gc> {
+        self.state.preload
+    }
+
     /// The root shape of tables with no inline slots, where `{}` starts.
     /// Stable for the lifetime of the runtime.
     pub fn empty_shape(self) -> Shape<'gc> {

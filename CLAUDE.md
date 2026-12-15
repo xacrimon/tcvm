@@ -8,7 +8,7 @@ TCVM is a Lua 5.5 implementation in Rust: parser, compiler, direct-threaded inte
 - macOS has no `timeout`: cap runs with `perl -e 'alarm 20; exec @ARGV' …`, and confirm a check produced output before reading silence as success.
 - Tests never shell out to `lua`. Derive expected output locally, then hardcode it in assertions or insta snapshots.
 - x86-64 runs in Docker (`--platform linux/amd64`, the image `rust:1-bookworm`).
-- Some differences from PUC Lua are deliberate (yielding across natives and message handlers, main-thread yield to the host, `%.14g` float tostring, buffered non-flushing `print`, text-only chunks, 0x7fffff00 string cap, `global` always reserved, PCG `math.random`). Don't report or "fix" them.
+- Some differences from PUC Lua are deliberate (yielding across natives and message handlers, main-thread yield to the host, `%.14g` float tostring, buffered non-flushing `print`, text-only chunks, 0x7fffff00 string cap, `global` always reserved, PCG `math.random`, no C modules (`package.cpath`, `loadlib`, C searchers), a `package.path` default without system directories). Don't report or "fix" them.
 
 ## Build and test
 ```sh

@@ -60,6 +60,12 @@ pub struct State<'gc> {
     /// and friends). Accessed via `Context::symbols()`.
     pub(crate) symbols: Symbols<'gc>,
     pub(crate) globals: Table<'gc>,
+    /// Every opened library and required module by name (PUC's registry
+    /// `_LOADED`): `package.loaded` until a script reassigns that field.
+    pub(crate) loaded: Table<'gc>,
+    /// PUC's registry `_PRELOAD`, as `loaded` is to `package.loaded`.
+    #[cfg(feature = "lib-package")]
+    pub(crate) preload: Table<'gc>,
     pub(crate) roots: DynamicRootSet<'gc>,
     pub(crate) interner: Interner<'gc>,
     /// Metatables shared by all values of a type that has no per-value one
@@ -168,6 +174,9 @@ impl Lua {
                 mt_classes: MtClasses::new(mc),
                 symbols,
                 globals: Table::new_with_shape(mc, root_shapes[0]),
+                loaded: Table::new_with_shape(mc, root_shapes[0]),
+                #[cfg(feature = "lib-package")]
+                preload: Table::new_with_shape(mc, root_shapes[0]),
                 roots: DynamicRootSet::new(mc),
                 interner,
                 type_metatables: std::array::from_fn(|_| Gc::new(mc, Lock::new(None))),

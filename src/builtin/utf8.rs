@@ -32,8 +32,7 @@ pub fn load<'gc>(ctx: Context<'gc>) {
         Value::string(pat),
     );
 
-    let lib_name = Value::string(LuaString::new(ctx, b"utf8"));
-    ctx.globals().raw_set(ctx, lib_name, Value::table(lib));
+    util::register_lib(ctx, b"utf8", lib);
 }
 
 // ---------------------------------------------------------------------------

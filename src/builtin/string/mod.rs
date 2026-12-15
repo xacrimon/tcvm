@@ -79,8 +79,7 @@ pub fn load<'gc>(ctx: Context<'gc>) {
 
     meta::install(ctx, lib);
 
-    let lib_name = Value::string(LuaString::new(ctx, b"string"));
-    ctx.globals().raw_set(ctx, lib_name, Value::table(lib));
+    util::register_lib(ctx, b"string", lib);
 }
 
 /// `byte(s [, i [, j]])` — the numeric codes of `s[i..j]` (1-based, negatives

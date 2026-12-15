@@ -85,8 +85,7 @@ pub fn load<'gc>(ctx: Context<'gc>) {
     set("maxinteger", Value::integer(ctx.mutation(), i64::MAX));
     set("mininteger", Value::integer(ctx.mutation(), i64::MIN));
 
-    let lib_name = Value::string(LuaString::new(ctx, b"math"));
-    ctx.globals().raw_set(ctx, lib_name, Value::table(lib));
+    crate::builtin::util::register_lib(ctx, b"math", lib);
 }
 
 // ---------------------------------------------------------------------------

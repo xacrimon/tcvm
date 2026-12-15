@@ -36,8 +36,7 @@ pub fn load<'gc>(ctx: Context<'gc>) {
         ],
     );
 
-    let lib_name = Value::string(LuaString::new(ctx, b"debug"));
-    ctx.globals().raw_set(ctx, lib_name, Value::table(lib));
+    util::register_lib(ctx, b"debug", lib);
 }
 
 /// `debug.getmetatable(v)` — `v`'s metatable, ignoring `__metatable`.
