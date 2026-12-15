@@ -103,7 +103,7 @@ pub fn load<'gc>(ctx: Context<'gc>) {
 
     let globals = ctx.globals();
     let s = |bytes: &[u8]| Value::string(LuaString::new(ctx, bytes));
-    globals.raw_set(ctx, s(b"_G"), Value::table(globals));
+    util::register_lib(ctx, b"_G", globals);
     // The language version, as LuaJIT reports "Lua 5.1".
     globals.raw_set(ctx, s(b"_VERSION"), s(b"Lua 5.5"));
 }
@@ -367,7 +367,7 @@ fn push_loaded<'gc>(
 }
 
 /// A load error as the Lua string `load` returns and `dofile` raises.
-fn load_error_value<'gc>(ctx: Context<'gc>, e: &LoadError) -> Value<'gc> {
+pub(crate) fn load_error_value<'gc>(ctx: Context<'gc>, e: &LoadError) -> Value<'gc> {
     let msg = crate::vm::stack::on_host(ctx, || e.to_string());
     Value::string(LuaString::truncated(ctx, msg.as_bytes()))
 }

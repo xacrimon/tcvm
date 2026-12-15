@@ -78,8 +78,7 @@ pub fn load<'gc>(ctx: Context<'gc>) {
         set(name, Function::new_cont(ctx.mutation(), handler, &[]));
     }
 
-    let lib_name = Value::string(LuaString::new(ctx, b"table"));
-    ctx.globals().raw_set(ctx, lib_name, Value::table(lib));
+    util::register_lib(ctx, b"table", lib);
 }
 
 /// `concat(t [, sep [, i [, j]]])` — concatenate `t[i]..t[j]` (numbers

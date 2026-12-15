@@ -6,6 +6,8 @@ use crate::builtin::strfmt_num;
 use crate::dmm::{Gc, Mutation};
 use crate::env::{Error, Function, LuaString, MetamethodBits, NativeClosure, Stack, Table, Value};
 use crate::lua::Context;
+#[cfg(feature = "lib-package")]
+use crate::vm::async_native::Local;
 use crate::vm::async_native::{AsyncError, Cx};
 use crate::vm::debug::object_type_name;
 use crate::vm::{IndexChain, NewIndexChain, walk_index_chain, walk_newindex_chain};
@@ -262,27 +264,42 @@ pub(crate) fn tostring_result<'gc>(
 // ---------------------------------------------------------------------------
 // Metamethod-aware access for async natives (`lua_geti`, `lua_getfield`,
 // `lua_seti`, `lua_setfield`, `luaL_len`). Values move through the native's
-// window, as in the C API.
+// window, as in the C API, but for `gettable` and `settable`.
 // ---------------------------------------------------------------------------
 
 /// `lua_geti`: push `window[idx][i]`, going through `__index`.
 pub(crate) async fn geti(cx: &Cx, idx: usize, i: i64) -> Result<(), AsyncError> {
-    get(cx, idx, |ctx| Value::integer(ctx.mutation(), i)).await
+    get(cx, |ctx, stack| {
+        (stack.get(idx), Value::integer(ctx.mutation(), i))
+    })
+    .await
 }
 
 /// `lua_getfield`: push `window[idx][k]`, going through `__index`.
 pub(crate) async fn getfield(cx: &Cx, idx: usize, k: &[u8]) -> Result<(), AsyncError> {
-    get(cx, idx, |ctx| Value::string(LuaString::new(ctx, k))).await
+    get(cx, |ctx, stack| {
+        (stack.get(idx), Value::string(LuaString::new(ctx, k)))
+    })
+    .await
 }
 
+/// `t[k]`, going through `__index`.
+#[cfg(feature = "lib-package")]
+pub(crate) async fn gettable(cx: &Cx, t: Local, k: Local) -> Result<Local, AsyncError> {
+    get(cx, |_, stack| (stack.get_local(t), stack.get_local(k))).await?;
+    Ok(cx.enter(|_, mut stack| {
+        let v = stack.pop();
+        stack.local(v)
+    }))
+}
+
+/// Push `t[k]`, going through `__index`, for the `(t, k)` of `access`.
 async fn get(
     cx: &Cx,
-    idx: usize,
-    key: impl for<'gc> FnOnce(Context<'gc>) -> Value<'gc>,
+    access: impl for<'gc> FnOnce(Context<'gc>, &mut Stack<'gc, '_>) -> (Value<'gc>, Value<'gc>),
 ) -> Result<(), AsyncError> {
     let call = cx.try_enter(|ctx, stack| {
-        let t = stack.get(idx);
-        let key = key(ctx);
+        let (t, key) = access(ctx, stack);
         if let Some(tbl) = t.get_table() {
             let v = tbl.raw_get(key);
             if !v.is_nil() {
@@ -322,25 +339,41 @@ async fn get(
 /// `lua_seti`: pop the top value into `window[idx][i]`, going through
 /// `__newindex`.
 pub(crate) async fn seti(cx: &Cx, idx: usize, i: i64) -> Result<(), AsyncError> {
-    set(cx, idx, |ctx| Value::integer(ctx.mutation(), i)).await
+    set(cx, |ctx, stack| {
+        (stack.get(idx), Value::integer(ctx.mutation(), i))
+    })
+    .await
 }
 
 /// `lua_setfield`: pop the top value into `window[idx][k]`, going through
 /// `__newindex`.
 pub(crate) async fn setfield(cx: &Cx, idx: usize, k: &[u8]) -> Result<(), AsyncError> {
-    set(cx, idx, |ctx| Value::string(LuaString::new(ctx, k))).await
+    set(cx, |ctx, stack| {
+        (stack.get(idx), Value::string(LuaString::new(ctx, k)))
+    })
+    .await
 }
 
+/// `t[k] = v`, going through `__newindex`.
+#[cfg(feature = "lib-package")]
+pub(crate) async fn settable(cx: &Cx, t: Local, k: Local, v: Local) -> Result<(), AsyncError> {
+    cx.enter(|_, mut stack| {
+        let v = stack.get_local(v);
+        stack.push(v);
+    });
+    set(cx, |_, stack| (stack.get_local(t), stack.get_local(k))).await
+}
+
+/// Pop the top value into `t[k]`, going through `__newindex`, for the
+/// `(t, k)` of `access`.
 async fn set(
     cx: &Cx,
-    idx: usize,
-    key: impl for<'gc> FnOnce(Context<'gc>) -> Value<'gc>,
+    access: impl for<'gc> FnOnce(Context<'gc>, &mut Stack<'gc, '_>) -> (Value<'gc>, Value<'gc>),
 ) -> Result<(), AsyncError> {
     let call = cx.try_enter(|ctx, stack| {
-        let t = stack.get(idx);
+        let (t, key) = access(ctx, stack);
         let v = stack.pop();
         let at = stack.len();
-        let key = key(ctx);
         // Tables without `__newindex` skip `walk_newindex_chain`, which would
         // look the key up first for nothing.
         if let Some(tbl) = t.get_table()
@@ -432,6 +465,14 @@ fn raise_not_implemented<'gc>(
         .map_or(&[][..], |s| s.as_bytes());
     let name = String::from_utf8_lossy(name);
     Err(Error::from_str(ctx, &format!("{name} is not implemented")))
+}
+
+/// Publish the standard library `lib` as global `name` and in
+/// `package.loaded` (`luaL_requiref`).
+pub(crate) fn register_lib<'gc>(ctx: Context<'gc>, name: &[u8], lib: Table<'gc>) {
+    let key = Value::string(LuaString::new(ctx, name));
+    ctx.globals().raw_set(ctx, key, Value::table(lib));
+    ctx.loaded().raw_set(ctx, key, Value::table(lib));
 }
 
 /// Set each of `names` in `lib` to [`not_implemented`], named `lib_name.name`.
@@ -571,6 +612,20 @@ pub(crate) fn check_string<'gc>(
     n: usize,
 ) -> Result<LuaString<'gc>, Error<'gc>> {
     to_lstring(ctx, v).ok_or_else(|| type_error(ctx, fname, n, "string", Some(v)))
+}
+
+/// [`check_string`] of argument `n` (1-based), telling a missing one ("got no
+/// value") from nil.
+pub(crate) fn check_string_arg<'gc>(
+    ctx: Context<'gc>,
+    stack: &Stack<'gc, '_>,
+    fname: &str,
+    n: usize,
+) -> Result<LuaString<'gc>, Error<'gc>> {
+    match stack.arg(n - 1) {
+        Some(v) => check_string(ctx, v, fname, n),
+        None => Err(type_error(ctx, fname, n, "string", None)),
+    }
 }
 
 /// `luaL_optstring`: [`check_string`], or `None` for nil.

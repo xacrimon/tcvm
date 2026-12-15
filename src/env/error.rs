@@ -75,13 +75,19 @@ impl<'gc> Error<'gc> {
     }
 
     /// Raise a message prefixed with the caller's position (`luaL_error`).
+    #[inline]
+    pub fn from_str(ctx: Context<'gc>, msg: &str) -> Self {
+        Self::from_bytes(ctx, msg.as_bytes())
+    }
+
+    /// [`from_str`](Self::from_str) of a message that need not be UTF-8.
     ///
     /// Out of line: it is the error tail of nearly every builtin, and inlined
     /// it drags string interning and allocation into their hot bodies.
     #[cold]
     #[inline(never)]
-    pub fn from_str(ctx: Context<'gc>, msg: &str) -> Self {
-        let s = LuaString::truncated(ctx, msg.as_bytes());
+    pub fn from_bytes(ctx: Context<'gc>, msg: &[u8]) -> Self {
+        let s = LuaString::truncated(ctx, msg);
         Error::new(ctx, Value::string(s)).with_level(1)
     }
 

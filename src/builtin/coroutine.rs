@@ -37,8 +37,7 @@ pub fn load<'gc>(ctx: Context<'gc>) {
         Function::new_native_with_entry(mc, yield_, &[], coro::ff_yield),
     );
 
-    let lib_name = Value::string(LuaString::new(ctx, b"coroutine"));
-    ctx.globals().raw_set(ctx, lib_name, Value::table(lib));
+    util::register_lib(ctx, b"coroutine", lib);
 }
 
 /// `coroutine.create(f)` — allocate a fresh `Thread`, prime it with a

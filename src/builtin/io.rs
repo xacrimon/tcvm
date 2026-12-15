@@ -208,8 +208,7 @@ pub fn load<'gc>(ctx: Context<'gc>) {
     lib.raw_set(ctx, str_val(ctx, b"stdout"), Value::userdata(stdout));
     lib.raw_set(ctx, str_val(ctx, b"stderr"), Value::userdata(stderr));
 
-    ctx.globals()
-        .raw_set(ctx, str_val(ctx, b"io"), Value::table(lib));
+    util::register_lib(ctx, b"io", lib);
 }
 
 #[inline]
@@ -717,10 +716,7 @@ fn lua_open<'gc>(
     closure: &NativeClosure<'gc>,
     mut stack: Stack<'gc, '_>,
 ) -> Result<(), Error<'gc>> {
-    let name = match stack.arg(0) {
-        Some(v) => util::check_string(ctx, v, "open", 1)?,
-        None => return Err(util::type_error(ctx, "open", 1, "string", None)),
-    };
+    let name = util::check_string_arg(ctx, &stack, "open", 1)?;
     let mode = util::opt_string(ctx, stack.get(1), "open", 2)?;
     let mode = mode.map_or(&b"r"[..], |m| m.as_bytes());
     // An invalid mode is a raised argument error, not a `(nil, msg, errno)`
@@ -1062,10 +1058,7 @@ fn lua_file_setvbuf<'gc>(
     if is_closed(u) {
         return Err(closed_file_error(ctx));
     }
-    let mode = match stack.arg(1) {
-        Some(v) => util::check_string(ctx, v, "setvbuf", 2)?,
-        None => return Err(util::type_error(ctx, "setvbuf", 2, "string", None)),
-    };
+    let mode = util::check_string_arg(ctx, &stack, "setvbuf", 2)?;
     let size = match stack.get(2) {
         v if v.is_nil() => LUAL_BUFFERSIZE,
         v => usize::try_from(util::check_integer(ctx, v, "setvbuf", 3)?)
