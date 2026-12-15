@@ -50,13 +50,17 @@ pub(crate) enum Edit {
 
 /// The allocation: each operand's location, the edits between
 /// instructions, sorted by program point, and those on the edges of
-/// branches into joins, by (branch, edge).
+/// branches into joins, by (branch, edge); per site (`VCode::sites`, a run
+/// `site_off[k]..site_off[k + 1]`) the values live across it and their
+/// stack slots, by vreg.
 #[derive(Debug)]
 pub(crate) struct Output {
     pub(crate) num_spillslots: usize,
     pub(crate) edits: Vec<(ProgPoint, Edit)>,
     pub(crate) edge_edits: Vec<(Inst, u8, Edit)>,
     pub(crate) allocs: Vec<Allocation>,
+    pub(crate) sites: Vec<(VReg, Allocation)>,
+    pub(crate) site_off: Vec<u32>,
 }
 
 pub(crate) enum InstOrEdit<'a> {
@@ -68,6 +72,11 @@ impl Output {
     pub(crate) fn inst_allocs(&self, f: &VCode, inst: Inst) -> &[Allocation] {
         let (a, n) = f.operands_of(inst.index());
         &self.allocs[a as usize..a as usize + n]
+    }
+
+    /// Site `k`'s values (`VCode::sites[k]`).
+    pub(crate) fn site(&self, k: usize) -> &[(VReg, Allocation)] {
+        &self.sites[self.site_off[k] as usize..self.site_off[k + 1] as usize]
     }
 
     /// The edits on edge `k` of the branch `inst`.

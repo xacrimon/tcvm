@@ -8,7 +8,7 @@
 use crate::env::value::{PAYLOAD_MASK, SMALL_INT, Value};
 use crate::jit::backend::aarch64::asm::{Cond, logical_imm};
 use crate::jit::backend::aarch64::inst::{MOp, ROWS, Sz};
-use crate::jit::backend::emit::{Call, Exit, Selected, Src};
+use crate::jit::backend::emit::{Call, Exit, Selected, SiteRep, Src};
 use crate::jit::backend::reg::{Block as RBlock, RegClass, VReg};
 use crate::jit::backend::vcode::{MInst, Pin, Remat, Slot};
 use crate::jit::bug;
@@ -690,9 +690,9 @@ impl Sel<'_> {
 
     /// The machine blocks, forward, from what was selected backward.
     /// A Lua call: its three results pinned, then the count (and for a
-    /// level's call the header's address); the site values join its list
-    /// once liveness is known (`site_values`). `BASE` is the callee's
-    /// around a fast entry's call.
+    /// level's call the header's address); what lives across it the
+    /// allocator finds (`site_reps`). `BASE` is the callee's around a fast
+    /// entry's call.
     fn call(&mut self, v: Val) {
         let i = *self.g.inst(v);
         let level = i.op == Op::CallLevel;
@@ -747,225 +747,53 @@ impl Sel<'_> {
         }
         self.out.calls.push(Call {
             inst,
-            own: len,
             hdr: i.aux as u8,
             pc,
             level,
             homes: (at, self.out.homes.len() as u32),
-            reps: (0, 0),
         });
     }
 
-    /// What lives across each call, from a backward liveness over the
-    /// selected code: every virtual register live past it but its results
-    /// and those the allocator makes again, and the object a derived
-    /// pointer among them points into. They join its list, each with the
-    /// representation its site map gives it.
-    fn site_values(&mut self) {
-        if self.out.calls.is_empty() {
-            return;
-        }
+    /// What each value is in a site map, should the allocator find it live
+    /// across a call (`Output::sites`): by register, from the first value
+    /// selected into it.
+    fn site_reps(&mut self) {
         let g = self.g;
-        let n = self.out.layout.order.len();
-        let mut params: Vec<Vec<usize>> = Vec::with_capacity(n);
-        let mut succs: Vec<Vec<(usize, Vec<usize>)>> = Vec::with_capacity(n);
-        for pos in 0..n {
-            let b = self.out.layout.order[pos];
-            let d = g.block(b);
-            let mut ps = Vec::new();
-            for p in d.start..d.end {
-                if g.insts[p as usize].op != Op::Param || d.npreds == 1 {
-                    break;
-                }
-                ps.push(self.reg(Val(p)).vreg());
-            }
-            params.push(ps);
-            let (to, ns) = g.succs(g.term(b));
-            let (_, _, args, nargs) = self.s.blocks[pos];
-            let mut at = args as usize;
-            let mut out = Vec::new();
-            for k in 0..ns {
-                let m = nargs[k] as usize;
-                let passed = self.s.args[at..at + m].iter().map(|r| r.vreg()).collect();
-                at += m;
-                out.push((self.out.layout.pos[to[k].idx()] as usize, passed));
-            }
-            succs.push(out);
-        }
-        // Past the parameters' registers, the last made before the calls' lists.
-        let nv = self.out.vcode.num_vregs();
-        let words = nv.div_ceil(64);
-        // Each value's register, and the value of each register.
-        let mut of_vreg = vec![NONE; nv];
+        let mut reps = std::mem::take(&mut self.out.site_reps);
+        reps.resize(self.out.vcode.num_vregs(), SiteRep::None);
         for (v, &r) in self.s.vreg.iter().enumerate() {
-            if r != NONE && of_vreg[r as usize] == NONE {
-                of_vreg[r as usize] = v as u32;
-            }
-        }
-        let set = |bits: &mut [u64], r: usize| bits[r / 64] |= 1 << (r % 64);
-        let clear = |bits: &mut [u64], r: usize| bits[r / 64] &= !(1 << (r % 64));
-        let mut live_in = vec![vec![0u64; words]; n];
-        let mut live = vec![0u64; words];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for pos in (0..n).rev() {
-                live.fill(0);
-                for (to, passed) in &succs[pos] {
-                    for (w, x) in live.iter_mut().zip(&live_in[*to]) {
-                        *w |= x;
-                    }
-                    for &p in &params[*to] {
-                        clear(&mut live, p);
-                    }
-                    for &a in passed {
-                        set(&mut live, a);
-                    }
-                }
-                let (at, end, _, _) = self.s.blocks[pos];
-                for k in at..end {
-                    let m = self.s.insts[k as usize];
-                    let mut uses = Vec::new();
-                    self.out.vcode.each_operand(&m, |r, def| {
-                        if def {
-                            clear(&mut live, r);
-                        } else {
-                            uses.push(r);
-                        }
-                    });
-                    for r in uses {
-                        set(&mut live, r);
-                    }
-                }
-                if live != live_in[pos] {
-                    live_in[pos].clone_from(&live);
-                    changed = true;
-                }
-            }
-        }
-        // Each call's site values, from what is live past it.
-        let calls_at: Vec<(u32, usize)> = (self.out.calls.iter().enumerate())
-            .map(|(c, x)| (x.inst, c))
-            .collect();
-        for pos in 0..n {
-            let (at, end, _, _) = self.s.blocks[pos];
-            if !calls_at.iter().any(|&(k, _)| (at..end).contains(&k)) {
+            if r == NONE || !matches!(reps[r as usize], SiteRep::None) {
                 continue;
             }
-            live.fill(0);
-            for (to, passed) in &succs[pos] {
-                for (w, x) in live.iter_mut().zip(&live_in[*to]) {
-                    *w |= x;
-                }
-                for &p in &params[*to] {
-                    clear(&mut live, p);
-                }
-                for &a in passed {
-                    set(&mut live, a);
-                }
-            }
-            for k in at..end {
-                let m = self.s.insts[k as usize];
-                if let Some(&(_, c)) = calls_at.iter().find(|&&(x, _)| x == k) {
-                    let mut across: Vec<usize> = Vec::new();
-                    let mut defs = Vec::new();
-                    self.out.vcode.each_operand(&m, |r, def| {
-                        if def {
-                            defs.push(r);
-                        }
-                    });
-                    for r in 0..nv {
-                        if live[r / 64] & 1 << (r % 64) != 0
-                            && !defs.contains(&r)
-                            && matches!(self.out.vcode.remat[r], Remat::None)
-                        {
-                            across.push(r);
-                        }
-                    }
-                    self.add_sites(c, k, &mut across, &of_vreg);
-                }
-                let m = self.s.insts[k as usize];
-                let mut uses = Vec::new();
-                self.out.vcode.each_operand(&m, |r, def| {
-                    if def {
-                        clear(&mut live, r);
-                    } else {
-                        uses.push(r);
-                    }
-                });
-                for r in uses {
-                    set(&mut live, r);
-                }
-            }
-        }
-    }
-
-    /// Call `c`'s (instruction `k`) site values `across`, with the object
-    /// each derived pointer among them points into, appended to its list.
-    fn add_sites(&mut self, c: usize, k: u32, across: &mut Vec<usize>, of_vreg: &[u32]) {
-        let g = self.g;
-        let rep_of = |r: usize| g.rep(Val(of_vreg[r]));
-        // A derived pointer's object, where it is a pointer the allocator
-        // does not make again (`Base` and `Thread` are no objects).
-        let mut j = 0;
-        while j < across.len() {
-            let v = Val(of_vreg[across[j]]);
+            let v = Val(v as u32);
             let i = g.inst(v);
-            if matches!(i.op, Op::Add | Op::Sub) && i.rep != Rep::Ptr {
-                for x in [Val(i.a), Val(i.b)] {
+            // An address inside an object, which would need the object kept.
+            let derived = matches!(i.op, Op::Add | Op::Sub)
+                && i.rep != Rep::Ptr
+                && [Val(i.a), Val(i.b)].into_iter().any(|x| {
                     let x = self.root(x);
-                    if g.rep(x) == Rep::Ptr && !matches!(g.op(x), Op::Base | Op::Thread) {
-                        let r = self.reg(x).vreg();
-                        if !across.contains(&r) && matches!(self.out.vcode.remat[r], Remat::None) {
-                            across.push(r);
-                        }
-                    }
-                }
-            }
-            j += 1;
-        }
-        let at = self.out.site_reps.len() as u32;
-        for &r in across.iter() {
-            let rep = match rep_of(r) {
-                Rep::Val => (SRep::Val, 0),
-                Rep::I32 => (SRep::I32, 0),
-                Rep::I64 => (SRep::I64, 0),
-                Rep::F64 => (SRep::F64, 0),
-                Rep::B1 => (SRep::B1, 0),
-                Rep::Ptr | Rep::None => {
-                    let set = g.facts[of_vreg[r] as usize].set;
-                    match obj_tag(set) {
-                        Some(tag) => (SRep::Obj, tag),
-                        None => {
-                            self.s.bail = Some(Bail::Unsupported(
-                                "a raw pointer of mixed kind across a call",
-                            ));
-                            (SRep::I64, 0)
-                        }
-                    }
-                }
+                    g.rep(x) == Rep::Ptr && !matches!(g.op(x), Op::Base | Op::Thread)
+                });
+            reps[r as usize] = match g.rep(v) {
+                _ if derived => SiteRep::Derived,
+                Rep::Val => SiteRep::Rep(SRep::Val, 0),
+                Rep::I32 => SiteRep::Rep(SRep::I32, 0),
+                Rep::I64 => SiteRep::Rep(SRep::I64, 0),
+                Rep::F64 => SiteRep::Rep(SRep::F64, 0),
+                Rep::B1 => SiteRep::Rep(SRep::B1, 0),
+                Rep::Ptr | Rep::None => match obj_tag(g.facts[v.0 as usize].set) {
+                    Some(tag) => SiteRep::Rep(SRep::Obj, tag),
+                    None => SiteRep::Mixed,
+                },
             };
-            self.out.site_reps.push(rep);
         }
-        self.out.calls[c].reps = (at, self.out.site_reps.len() as u32);
-        // The list again at the pool's end, the site values after it.
-        let m = &mut self.s.insts[k as usize];
-        let row = &ROWS[m.op as usize];
-        let (s, l) = (
-            row.slot_of(Slot::Start).unwrap(),
-            row.slot_of(Slot::Len).unwrap(),
-        );
-        let (start, len) = (m.ops[s] as usize, m.ops[l] as usize);
-        let pool = &mut self.out.vcode.pool;
-        let new = pool.len();
-        pool.extend_from_within(start..start + len);
-        pool.extend(across.iter().map(|&r| r as u32));
-        m.ops[s] = new as u32;
-        m.ops[l] = (pool.len() - new) as u32;
+        self.out.site_reps = reps;
     }
 
     fn finish(&mut self) {
-        self.site_values();
+        if !self.out.calls.is_empty() {
+            self.site_reps();
+        }
         let g = self.g;
         let n = self.out.layout.order.len();
         let pos_of =
@@ -1026,6 +854,7 @@ impl Sel<'_> {
         for c in &mut self.out.calls {
             c.inst = u32::MAX - c.inst;
         }
+        (self.out.vcode.sites).extend(self.out.calls.iter().map(|c| c.inst));
         self.out.vcode.loop_of.clone_from(&self.out.layout.loop_of);
         (self.out.vcode.loop_parent).clone_from(&self.out.layout.loop_parent);
     }

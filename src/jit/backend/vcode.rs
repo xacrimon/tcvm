@@ -71,9 +71,7 @@ pub(crate) enum List {
     /// Uses read at the late point from wherever each value is.
     AnyLoc,
     /// The definitions and uses its row pins to registers, in order, the
-    /// definitions first (`MInst::n` of them); then the site values: what
-    /// lives across the call, each read at the late point from a stack
-    /// slot, which its site map names.
+    /// definitions first (`MInst::n` of them).
     Pinned(&'static Pins),
 }
 
@@ -225,6 +223,9 @@ pub(crate) struct VCode {
     /// header), and for a header the enclosing loop's; `u32::MAX` for none.
     pub(crate) loop_of: Vec<u32>,
     pub(crate) loop_parent: Vec<u32>,
+    /// The instructions whose site maps the allocator gives (`ra::Output`'s
+    /// `sites`): Lua calls, which clobber every register it hands out.
+    pub(crate) sites: Vec<u32>,
 }
 
 /// A pinned register, as a value.
@@ -288,6 +289,7 @@ impl VCode {
             entry: RBlock::new(0),
             loop_of: Vec::new(),
             loop_parent: Vec::new(),
+            sites: Vec::new(),
         }
     }
 
@@ -305,6 +307,7 @@ impl VCode {
         self.remat.clear();
         self.loop_of.clear();
         self.loop_parent.clear();
+        self.sites.clear();
     }
 
     pub(crate) fn new_vreg(&mut self, class: RegClass) -> VReg {
@@ -435,10 +438,7 @@ impl VCode {
             List::Pinned(p) if j < p.defs.len() + p.uses.len() => {
                 Operand::reg_fixed_use(v, p.uses[j - p.defs.len()])
             }
-            List::Pinned(_) => {
-                Operand::new(v, OperandConstraint::Stack, Kind::Use, OperandPos::Late)
-            }
-            List::None => bug!("operand {k} of {}", row.name),
+            List::Pinned(_) | List::None => bug!("operand {k} of {}", row.name),
         }
     }
 

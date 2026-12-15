@@ -10,7 +10,7 @@ use crate::jit::backend::aarch64::asm::{
 };
 use crate::jit::backend::aarch64::inst::MOp;
 use crate::jit::backend::emit::{
-    Emitted, ExitOut, Selected, SiteOut, Src, rotate_loops, thread_jumps,
+    Emitted, ExitOut, Selected, SiteOut, SiteRep, Src, rotate_loops, thread_jumps,
 };
 use crate::jit::backend::ra::{Edit, InstOrEdit, Output};
 use crate::jit::backend::reg::{Allocation, Block, Inst, PReg, RegClass};
@@ -192,21 +192,21 @@ pub(crate) fn emit(
     em.a.orr_shift(Sz::X, X16, X17, X16, Shift::Lsl, 48);
     em.a.b_far(addr!(abi::exit_common));
     let at = |l: Label| em.a.label_offset(l) as u32;
-    let sites = (s.calls.iter())
-        .map(|c| {
+    let sites = (s.calls.iter().enumerate())
+        .map(|(k, c)| {
             let ret = returns.iter().find(|r| r.0 == c.inst as usize);
             let ret = ret
                 .unwrap_or_else(|| bug!("a call without its return address"))
                 .1;
-            SiteOut {
+            Ok(SiteOut {
                 key: at(ret),
                 hdr: c.hdr,
                 pc: c.pc,
                 level: c.level,
-                entries: site_map(s, out, c),
-            }
+                entries: site_map(s, out, k)?,
+            })
         })
-        .collect();
+        .collect::<Result<_, Bail>>()?;
     Ok(Emitted {
         fast_entry: fast_entry.map(at),
         sites,
@@ -219,31 +219,38 @@ pub(crate) fn emit(
     })
 }
 
-/// A call's site map: each site value's stack slot and representation, and
-/// the homes, whose frame slots hold their values.
-fn site_map(s: &Selected, out: &Output, c: &crate::jit::backend::emit::Call) -> Vec<SnapEntry> {
-    let allocs = out.inst_allocs(&s.vcode, Inst::new(c.inst as usize));
-    let first = s.vcode.row(c.inst as usize).regs() + c.own as usize;
-    let reps = &s.site_reps[c.reps.0 as usize..c.reps.1 as usize];
-    let mut entries: Vec<SnapEntry> = (reps.iter().enumerate())
-        .map(|(j, &(rep, tag))| {
-            let Some(slot) = allocs[first + j].as_stack() else {
-                bug!("a site value in no stack slot");
-            };
-            SnapEntry {
-                reg: if rep == SRep::Obj { tag } else { 0 },
-                rep,
-                loc: Loc::Spill(slot.index() as u16),
+/// Call `k`'s site map: each value the allocator found live across it,
+/// in its stack slot, and the homes, whose frame slots hold their values.
+fn site_map(s: &Selected, out: &Output, k: usize) -> Result<Vec<SnapEntry>, Bail> {
+    let c = &s.calls[k];
+    let mut entries = Vec::with_capacity(out.site(k).len());
+    for &(v, slot) in out.site(k) {
+        let (rep, tag) = match s.site_reps[v.vreg()] {
+            SiteRep::Rep(rep, tag) => (rep, tag),
+            SiteRep::Mixed => {
+                return Err(Bail::Unsupported(
+                    "a raw pointer of mixed kind across a call",
+                ));
             }
-        })
-        .collect();
+            SiteRep::Derived => return Err(Bail::Unsupported("a derived pointer across a call")),
+            SiteRep::None => bug!("an operation's temporary across a call"),
+        };
+        let Some(slot) = slot.as_stack() else {
+            bug!("a site value in no stack slot");
+        };
+        entries.push(SnapEntry {
+            reg: if rep == SRep::Obj { tag } else { 0 },
+            rep,
+            loc: Loc::Spill(slot.index() as u16),
+        });
+    }
     let homes = &s.homes[c.homes.0 as usize..c.homes.1 as usize];
     entries.extend(homes.iter().map(|&r| SnapEntry {
         reg: r,
         rep: SRep::Val,
         loc: Loc::Slot(r),
     }));
-    entries
+    Ok(entries)
 }
 
 /// The runtime record of an exit: each entry's location after allocation.

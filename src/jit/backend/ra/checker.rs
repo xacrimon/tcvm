@@ -818,7 +818,7 @@ impl<'a> Checker<'a> {
         // Process uses, defs, and clobbers; a constant's definition left
         // unmaterialized defines nothing.
         let n = self.f.operands_of(inst.index()).1;
-        let (operands, allocs): (Vec<_>, Vec<_>) = (0..n)
+        let (mut operands, mut allocs): (Vec<_>, Vec<_>) = (0..n)
             .map(|k| self.f.operand(&self.abi, inst.index(), k))
             .zip(out.inst_allocs(self.f, inst).iter().cloned())
             .filter(|(op, a)| {
@@ -827,6 +827,23 @@ impl<'a> Checker<'a> {
                     && self.remat.get(op.vreg().vreg()).copied().unwrap_or(false))
             })
             .unzip();
+        // A site's values are in their slots through it: read late.
+        if let Some(k) = self
+            .f
+            .sites
+            .iter()
+            .position(|&i| i as usize == inst.index())
+        {
+            for &(v, a) in out.site(k) {
+                operands.push(Operand::new(
+                    v,
+                    OperandConstraint::Stack,
+                    OperandKind::Use,
+                    OperandPos::Late,
+                ));
+                allocs.push(a);
+            }
+        }
         let clobbers: Vec<_> = (self.f.inst_clobbers(&self.abi, inst))
             .into_iter()
             .collect();

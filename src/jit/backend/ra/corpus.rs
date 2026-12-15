@@ -13,7 +13,7 @@ use crate::jit::backend::vcode::{Constraint, List, Remat, Slot, VCode};
 /// Format 5: instruction records, the pool and the opcode table they are
 /// read through, the pinned lists' registers and the allocatable set with
 /// it. Earlier formats are refused.
-const MAGIC: u32 = 0x5241_0005;
+const MAGIC: u32 = 0x5241_0006;
 
 fn slot_bits(s: Slot) -> u32 {
     match s {
@@ -137,6 +137,7 @@ pub(crate) fn write(f: &VCode, env: &Env, order: &[u32], hot: usize, out: &Outpu
     w.u32(f.entry_block().index() as u32);
     w.list(f.loop_of.iter().copied());
     w.list(f.loop_parent.iter().copied());
+    w.list(f.sites.iter().copied());
     w.list(order.iter().copied());
     w.u32(hot as u32);
     w.u32(out.num_spillslots as u32);
@@ -165,6 +166,9 @@ pub(crate) fn write(f: &VCode, env: &Env, order: &[u32], hot: usize, out: &Outpu
         edit(&mut w, e);
     }
     w.list(out.allocs.iter().map(|&a| alloc_bits(a)));
+    w.list(out.sites.iter().map(|&(v, _)| v.bits() as u32));
+    w.list(out.sites.iter().map(|&(_, a)| alloc_bits(a)));
+    w.list(out.site_off.iter().copied());
     w.0
 }
 
@@ -290,6 +294,7 @@ pub(crate) fn read(d: &[u8]) -> Result<Case, String> {
     f.entry = Block::new(r.u32() as usize);
     f.loop_of = r.list().collect();
     f.loop_parent = r.list().collect();
+    f.sites = r.list().collect();
     let order = r.list().collect();
     let hot = r.u32() as usize;
     let num_spillslots = r.u32() as usize;
@@ -318,6 +323,12 @@ pub(crate) fn read(d: &[u8]) -> Result<Case, String> {
         })
         .collect();
     let allocs = r.list().map(alloc).collect();
+    let vs: Vec<VReg> = r.list().map(VReg::from_bits).collect();
+    let sites = vs
+        .into_iter()
+        .zip(r.list().map(alloc).collect::<Vec<_>>())
+        .collect();
+    let site_off = r.list().collect();
     if r.1 != d.len() {
         return Err("trailing bytes".into());
     }
@@ -331,6 +342,8 @@ pub(crate) fn read(d: &[u8]) -> Result<Case, String> {
             edits,
             edge_edits,
             allocs,
+            sites,
+            site_off,
         },
     })
 }

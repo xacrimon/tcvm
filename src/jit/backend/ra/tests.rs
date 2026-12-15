@@ -9,7 +9,9 @@ use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg64;
 
 use super::{Ctx, Env, Output};
-use crate::jit::backend::reg::{Block as RBlock, Inst, PReg, PRegSet, ProgPoint, RegClass, VReg};
+use crate::jit::backend::reg::{
+    Block as RBlock, Inst, OperandKind, PReg, PRegSet, ProgPoint, RegClass, VReg,
+};
 use crate::jit::backend::vcode::{
     CAbi, Clobbers, Constraint, Flow, List, MInst, Pins, Remat, Row, Slot, VCode,
 };
@@ -324,8 +326,8 @@ impl Gen {
                 i
             }
             10 => {
-                // A Lua call: its results and count pinned, the values that
-                // live across it in stack slots, every register clobbered.
+                // A Lua call: its results and count pinned, every register
+                // clobbered; what lives across it the allocator reports.
                 let ints: Vec<VReg> = (avail.iter().copied())
                     .filter(|v| v.class() == RegClass::Int)
                     .collect();
@@ -335,10 +337,6 @@ impl Gen {
                 let results: Vec<VReg> = (0..3).map(|_| self.v.new_vreg(RegClass::Int)).collect();
                 let mut words = results.clone();
                 words.push(count);
-                let mut across = self.snapshot(avail);
-                across.sort_by_key(|v| v.vreg());
-                across.dedup();
-                words.extend(across);
                 defs.extend(results);
                 let mut i = I::new(&[]).with_list(List::Pinned(&CALL_PINS), 3, words);
                 i.clobbers = Clobbers::Allocatable;
@@ -504,7 +502,10 @@ impl Gen {
                     m.ops[k + 1] = i.words.len() as u32;
                     self.v.pool.extend(i.words.iter().map(|v| v.vreg() as u32));
                 }
-                self.v.push(m);
+                let at = self.v.push(m);
+                if matches!(i.list, List::Pinned(_)) {
+                    self.v.sites.push(at.index() as u32);
+                }
             }
             let end = self.v.insts.len() as u32;
             let succs: Vec<RBlock> = b.succs.iter().map(|&s| RBlock::new(s as usize)).collect();
@@ -688,7 +689,82 @@ fn check(v: &VCode, abi: CAbi, out: &Output) -> Result<(), String> {
     checker.allow_unmaterialized(remat, src);
     checker.prepare(out);
     checker.run().map_err(|e| format!("{e:?}"))?;
-    super::check_operands(v, &abi, out)
+    super::check_operands(v, &abi, out)?;
+    check_sites(v, &abi, out)
+}
+
+/// Each site's report (the checker sees its slots hold their values) is
+/// what lives across it: a value live after it, not defined by it, and
+/// unreported only if computed again.
+fn check_sites(v: &VCode, abi: &CAbi, out: &Output) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    if v.sites.is_empty() {
+        return Ok(());
+    }
+    let nb = v.num_blocks();
+    let step = |i: usize, live: &mut BTreeSet<usize>| {
+        let (_, n) = v.operands_of(i);
+        let ops: Vec<_> = (0..n).map(|k| v.operand(abi, i, k)).collect();
+        for op in ops.iter().filter(|o| o.kind() == OperandKind::Def) {
+            live.remove(&op.vreg().vreg());
+        }
+        for op in ops.iter().filter(|o| o.kind() == OperandKind::Use) {
+            live.insert(op.vreg().vreg());
+        }
+    };
+    let mut live_in: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nb];
+    let live_out = |b: usize, live_in: &[BTreeSet<usize>]| {
+        let mut live = BTreeSet::new();
+        for (k, &s) in v.block_succs(RBlock::new(b)).iter().enumerate() {
+            let params: BTreeSet<usize> = v.block_params(s).iter().map(|p| p.vreg()).collect();
+            live.extend(live_in[s.index()].difference(&params));
+            live.extend(
+                v.branch_blockparams(RBlock::new(b), k)
+                    .iter()
+                    .map(|a| a.vreg()),
+            );
+        }
+        live
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..nb).rev() {
+            let mut live = live_out(b, &live_in);
+            let insts: Vec<Inst> = v.block_insns(RBlock::new(b)).iter().collect();
+            for i in insts.iter().rev() {
+                step(i.index(), &mut live);
+            }
+            if live != live_in[b] {
+                live_in[b] = live;
+                changed = true;
+            }
+        }
+    }
+    for b in 0..nb {
+        let mut live = live_out(b, &live_in);
+        let insts: Vec<Inst> = v.block_insns(RBlock::new(b)).iter().collect();
+        for i in insts.iter().rev() {
+            if let Some(k) = v.sites.iter().position(|&x| x as usize == i.index()) {
+                let (_, n) = v.operands_of(i.index());
+                let defs: BTreeSet<usize> = (0..n)
+                    .map(|j| v.operand(abi, i.index(), j))
+                    .filter(|o| o.kind() == OperandKind::Def)
+                    .map(|o| o.vreg().vreg())
+                    .collect();
+                let across: BTreeSet<usize> = live.difference(&defs).copied().collect();
+                let told: BTreeSet<usize> = out.site(k).iter().map(|s| s.0.vreg()).collect();
+                if let Some(x) = told.difference(&across).next() {
+                    return Err(format!("site {k}: v{x} reported, not live across"));
+                }
+                if let Some(x) = (across.difference(&told)).find(|&&x| v.remat[x] == Remat::None) {
+                    return Err(format!("site {k}: v{x} live across, not reported"));
+                }
+            }
+            step(i.index(), &mut live);
+        }
+    }
+    Ok(())
 }
 
 /// 300 functions by default; `TCVM_RA_CASES` runs more (a change to the
@@ -756,7 +832,9 @@ fn recorded_allocations_stay_the_same() {
         let same = out.num_spillslots == c.out.num_spillslots
             && out.edits == c.out.edits
             && out.edge_edits == c.out.edge_edits
-            && out.allocs == c.out.allocs;
+            && out.allocs == c.out.allocs
+            && out.sites == c.out.sites
+            && out.site_off == c.out.site_off;
         if !same {
             differ += 1;
             if differ <= 5 {

@@ -82,12 +82,17 @@ pub(super) struct Resolve {
     held16: Vec<u16>,
     now16: Vec<u16>,
     next16: Vec<u16>,
+    /// `site_values`': each site's late point by point, and what lives
+    /// across each as `(site, value, slot)`.
+    site_at: Vec<(Pos, u32)>,
+    site_hits: Vec<(u32, u32, u32)>,
 }
 
 impl Resolve {
     pub(super) fn clear(&mut self) {
         clear!(self; split, moves, sorted, keys, group, busy, all, ivs, once, cur, live, dead, held,
-            now, next, reached, work, queued, keep, genkill, mloc, eff, eoff, held16, now16, next16);
+            now, next, reached, work, queued, keep, genkill, mloc, eff, eoff, held16, now16, next16,
+            site_at, site_hits);
         for s in &mut self.slots {
             s.clear();
         }
@@ -263,12 +268,84 @@ impl Ra {
                 self.sequence(group, |e| edits.push((at, e)))?;
             }
         }
+        let (mut sites, mut site_off) = (Vec::new(), Vec::new());
+        self.site_values(f, t, &mut sites, &mut site_off)?;
         Ok(Output {
             num_spillslots: self.num_slots as usize,
             edits,
             edge_edits,
             allocs: std::mem::take(&mut self.allocs),
+            sites,
+            site_off,
         })
+    }
+
+    /// Each site's values: those live across it (defined before its late
+    /// point and live after it), in the slots its clobbers leave them in.
+    /// One computed again after it is none: its source, if any, is live
+    /// across too.
+    fn site_values(
+        &self,
+        f: &VCode,
+        t: &mut Resolve,
+        sites: &mut Vec<(VReg, Allocation)>,
+        off: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        let n = f.sites.len();
+        off.resize(n + 1, 0);
+        if n == 0 {
+            return Ok(());
+        }
+        let Resolve {
+            site_at: at,
+            site_hits: hits,
+            ..
+        } = t;
+        // A block's instructions are consecutive, in order, from its first
+        // linear index.
+        for (k, &i) in f.sites.iter().enumerate() {
+            let b = f.blocks.partition_point(|d| d.start <= i) - 1;
+            if self.rank[b] == NONE {
+                return Err(format!("site {k} in a block not allocated"));
+            }
+            let l = self.first[b] + (i - f.blocks[b].start);
+            at.push((2 * l + 1, k as u32));
+        }
+        at.sort_unstable();
+        for v in 0..self.vregs.len() {
+            let run = &self.ivs[self.own[v] as usize..self.own[v + 1] as usize];
+            for &(a, b) in run {
+                let mut j = at.partition_point(|s| s.0 <= a);
+                while j < at.len() && at[j].0 + 1 < b {
+                    let (p, k) = at[j];
+                    let g = self.rep[v];
+                    let x =
+                        (self.piece_at(g, p)).ok_or_else(|| format!("v{v} has no piece at {p}"))?;
+                    match self.pieces[x as usize].loc {
+                        Loc::Stack => hits.push((k, v as u32, self.vregs[g as usize].slot)),
+                        Loc::Remat => {}
+                        _ => return Err(format!("v{v} in a register across site {k}")),
+                    }
+                    j += 1;
+                }
+            }
+        }
+        hits.sort_unstable();
+        for &(k, _, _) in hits.iter() {
+            off[k as usize + 1] += 1;
+        }
+        for k in 0..n {
+            off[k + 1] += off[k];
+        }
+        sites.reserve_exact(hits.len());
+        sites.extend(hits.iter().map(|&(_, v, slot)| {
+            let v = v as usize;
+            (
+                VReg::new(v, f.vreg_classes[v]),
+                Allocation::stack(SpillSlot::new(slot as usize)),
+            )
+        }));
+        Ok(())
     }
 
     /// Each group's pieces by start as a run of `flat`, for lookups; the
