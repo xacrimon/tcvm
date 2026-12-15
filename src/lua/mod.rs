@@ -21,7 +21,7 @@ pub use stash::{
 use crate::builtin;
 use crate::dmm::Rootable;
 use crate::dmm::arena::{CollectionPhase, MarkedArena};
-use crate::dmm::{Arena, Collect, DynamicRootSet, Gc, GcLock, Lock, Mutation};
+use crate::dmm::{Arena, Collect, DynamicRootSet, Gc, Lock, Mutation};
 use crate::env::shape::{INLINE_CAPS, MtClasses, Shape};
 use crate::env::string::Interner;
 use crate::env::value::ValueKind;
@@ -70,7 +70,7 @@ pub struct State<'gc> {
     pub(crate) interner: Interner<'gc>,
     /// Metatables shared by all values of a type that has no per-value one
     /// (PUC's `G(L)->mt`); see `type_metatable`.
-    pub(crate) type_metatables: [GcLock<'gc, Option<Table<'gc>>>; 6],
+    pub(crate) type_metatables: [Gc<'gc, TypeMt<'gc>>; 6],
     /// The `next` that `pairs` returns, and the iterator `ipairs` does:
     /// `TFORCALL` walks a table itself when its loop's iterator is one.
     pub(crate) next: Function<'gc>,
@@ -93,11 +93,49 @@ pub struct State<'gc> {
     pub(crate) stacks: std::rc::Rc<crate::vm::stack::StackPool>,
 }
 
+/// The metatable a type shares (`State::type_metatable`), and the regions
+/// that assume it (`jit::deps`). The metatable's word is first: compiled
+/// code reads it there (`jit::layout::TYPE_MT`).
+#[derive(Collect)]
+#[collect(internal, no_drop)]
+#[repr(C)]
+pub(crate) struct TypeMt<'gc> {
+    pub(crate) mt: Lock<Option<Table<'gc>>>,
+    #[cfg(jit)]
+    pub(crate) deps: crate::jit::deps::DepSlot<'gc>,
+}
+
+impl<'gc> TypeMt<'gc> {
+    #[inline]
+    pub(crate) fn get(&self) -> Option<Table<'gc>> {
+        self.mt.get()
+    }
+
+    /// Store `mt`, invalidating the regions that assumed the old one.
+    pub(crate) fn set(this: Gc<'gc, Self>, mc: &Mutation<'gc>, mt: Option<Table<'gc>>) {
+        #[cfg(jit)]
+        crate::jit::deps::invalidate(mc, &this.deps, u64::MAX);
+        let _ = Gc::write(mc, this);
+        // SAFETY: the barrier ran above.
+        unsafe { this.mt.as_cell() }.set(mt);
+    }
+
+    /// Note that `region` assumes this type's metatable stays.
+    #[cfg(jit)]
+    pub(crate) fn depend(
+        this: Gc<'gc, Self>,
+        mc: &Mutation<'gc>,
+        region: Gc<'gc, crate::jit::region::Region<'gc>>,
+    ) {
+        crate::jit::deps::add(mc, this, &this.deps, region, 1);
+    }
+}
+
 impl<'gc> State<'gc> {
     /// The metatable slot shared by every value of `kind`, which must not be
     /// table or userdata.
     #[inline]
-    pub(crate) fn type_metatable(&self, kind: ValueKind) -> GcLock<'gc, Option<Table<'gc>>> {
+    pub(crate) fn type_metatable(&self, kind: ValueKind) -> Gc<'gc, TypeMt<'gc>> {
         let slot = match kind {
             ValueKind::Nil => 0,
             ValueKind::Boolean => 1,
@@ -179,7 +217,16 @@ impl Lua {
                 preload: Table::new_with_shape(mc, root_shapes[0]),
                 roots: DynamicRootSet::new(mc),
                 interner,
-                type_metatables: std::array::from_fn(|_| Gc::new(mc, Lock::new(None))),
+                type_metatables: std::array::from_fn(|_| {
+                    Gc::new(
+                        mc,
+                        TypeMt {
+                            mt: Lock::new(None),
+                            #[cfg(jit)]
+                            deps: Lock::new(None),
+                        },
+                    )
+                }),
                 next: Function::new_native(mc, builtin::lua_next, &[]),
                 ipairs_iter: Function::new_cont(mc, builtin::ipairs_aux, &[]),
                 unwind: Function::new_native(mc, crate::vm::unwind::unwind_native, &[]),

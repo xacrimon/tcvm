@@ -3,20 +3,28 @@
 //! indexed one a generic op the key's kind decides. Upvalues are loads.
 
 use super::Builder;
+use super::Dep;
+use crate::env::MtCache;
 use crate::env::function::InlineCache;
 use crate::env::shape::Kind;
 use crate::env::table::SlotLoc;
+use crate::env::value::Value;
 use crate::env::{LuaString, MetamethodBits, Shape};
 use crate::instruction::{Instruction, Op as Bc};
 use crate::jit::compile::Bail;
+use crate::jit::deps;
 use crate::jit::feedback as fb;
 use crate::jit::feedback::MAX_SHAPES;
 use crate::jit::ir::access::ARRAY;
 use crate::jit::ir::fields::Field;
 use crate::jit::ir::ops::{Cc, ExitTag, Helper, Op};
-use crate::jit::ir::sites::{Case, FieldSite, Form};
+use crate::jit::ir::sites::{Case, FieldSite, Form, Found, Walk};
 use crate::jit::ir::types::{Rep, TypeSet};
 use crate::jit::ir::{BlockFlags, Val};
+
+/// The most `__index` levels a compile walks: a deeper chain, or a cycle,
+/// takes the helper.
+const MAX_WALK: usize = 8;
 
 impl<'gc> Builder<'_, 'gc> {
     fn load(&mut self, f: Field, base: Val, k: u32) -> Val {
@@ -157,11 +165,14 @@ impl<'gc> Builder<'_, 'gc> {
             kind: Kind::ANY,
             expect: 0,
             to: 0,
+            walk: Walk::NONE,
         };
         let mut site = FieldSite {
             key: self.pool.intern(kv.to_raw()),
             n: 0,
             cases: [none; MAX_SHAPES],
+            string: Walk::NONE,
+            pinned: false,
         };
         // More shapes than a site takes: megamorphic, the helper's.
         if shapes.len() <= MAX_SHAPES {
@@ -170,6 +181,9 @@ impl<'gc> Builder<'_, 'gc> {
                 self.shapes.push(s);
             }
             site.n = shapes.len() as u8;
+        }
+        if get && self.proto.feedback.bits(self.pc as usize) & fb::STR != 0 {
+            site.string = self.string_walk(key);
         }
         let at = self.e.sites.field(site);
         if at.is_none() {
@@ -193,6 +207,12 @@ impl<'gc> Builder<'_, 'gc> {
             match slot {
                 Some(k) => (c.form, c.loc) = (Form::Own, SlotLoc::new(s, k)),
                 None => c.form = Form::Absent,
+            }
+            if slot.is_none() && c.classed {
+                let w = self.walk(s.mt_cache(), key, false);
+                if w.found != Found::Helper {
+                    (c.form, c.walk) = (Form::Inherit, w);
+                }
             }
             return c;
         }
@@ -226,6 +246,138 @@ impl<'gc> Builder<'_, 'gc> {
             None => {}
         }
         c
+    }
+
+    /// Assume `d`, for the record being made: its index in `Sites::deps_used`.
+    pub(super) fn depend(&mut self, d: Dep<'gc>) {
+        self.deps.push(d);
+        self.e.sites.deps_used.push(false);
+    }
+
+    /// The `__index` walk for `key` from tables of class `class` that lack
+    /// it, up to `MAX_WALK` levels: what the region may take for the value,
+    /// and the dependencies that rest on. `string`: from the strings'
+    /// metatable, which has no run-time form here.
+    fn walk(&mut self, class: Option<MtCache<'gc>>, key: LuaString<'gc>, string: bool) -> Walk {
+        let at = self.deps.len();
+        let mut w = Walk::NONE;
+        w.found = self.walk_levels(class, key, &mut w);
+        if string && w.found == Found::Live {
+            w.found = Found::Helper;
+        }
+        // The helper reads what it finds; the run-time form compares it.
+        if matches!(w.found, Found::Helper | Found::Live) {
+            self.deps.truncate(at);
+            self.e.sites.deps_used.truncate(at);
+        }
+        w.deps = (at as u32, (self.deps.len() - at) as u32);
+        w
+    }
+
+    fn walk_levels(
+        &mut self,
+        class: Option<MtCache<'gc>>,
+        key: LuaString<'gc>,
+        w: &mut Walk,
+    ) -> Found {
+        let Some(mut class) = class else {
+            return Found::Nil;
+        };
+        for depth in 0..MAX_WALK {
+            if class.is_stale() || (class.is_volatile() && depth > 0) {
+                return Found::Helper;
+            }
+            let volatile = class.is_volatile();
+            if !volatile {
+                self.depend(Dep::Class(class, MetamethodBits::INDEX));
+            }
+            let index = class.mm(MetamethodBits::INDEX);
+            if index.is_nil() && !volatile {
+                return Found::Nil;
+            }
+            // A function's call is step 5's.
+            let Some(h) = index.get_table() else {
+                return Found::Helper;
+            };
+            let hs = h.shape();
+            if hs.is_dict() {
+                return Found::Helper;
+            }
+            let slot = hs.find_slot(key);
+            if volatile || !hs.is_watched() || hs.is_volatile_holder() {
+                return match slot {
+                    Some(k) if depth == 0 => {
+                        self.holder(w, h);
+                        (w.class, w.holder_shape) = (class.as_word(), hs.as_word());
+                        w.loc = SlotLoc::new(hs, k);
+                        self.shapes.push(hs);
+                        Found::Live
+                    }
+                    _ => Found::Helper,
+                };
+            }
+            self.depend(Dep::Shape(hs, deps::SHAPE_GROUP));
+            if let Some(k) = slot {
+                if hs.slot_mutable(k) {
+                    self.holder(w, h);
+                    w.loc = SlotLoc::new(hs, k);
+                    return Found::Slot;
+                }
+                self.depend(Dep::Shape(hs, deps::slot_group(k)));
+                let v = h.inner().borrow().named_get(k);
+                // A nil walks on, as the interpreter's lookup does.
+                if !v.is_nil() {
+                    w.value = v.to_raw();
+                    w.set = TypeSet::of(v).bits();
+                    if TypeSet::HEAP.contains(TypeSet::of(v)) {
+                        w.index = self.pool.intern(v.to_raw());
+                    }
+                    return Found::Const;
+                }
+            }
+            match hs.mt_cache() {
+                None => return Found::Nil,
+                Some(c) => class = c,
+            }
+        }
+        Found::Helper
+    }
+
+    /// The holder `h` as the walk's value: a constant the pool keeps.
+    fn holder(&mut self, w: &mut Walk, h: crate::env::Table<'gc>) {
+        let v = Value::table(h);
+        (w.value, w.set) = (v.to_raw(), TypeSet::TAB.bits());
+        w.index = self.pool.intern(v.to_raw());
+    }
+
+    /// The walk for `key` from the strings' metatable, on its staying.
+    fn string_walk(&mut self, key: LuaString<'gc>) -> Walk {
+        let cell = self
+            .ctx
+            .type_metatable_cell(crate::env::value::ValueKind::String);
+        let at = self.deps.len();
+        self.depend(Dep::TypeMt(cell));
+        let class = cell.get().and_then(|mt| mt.inner().borrow().mt_cache());
+        let mut w = match class {
+            Some(c) => self.walk(Some(c), key, true),
+            None => Walk {
+                found: Found::Helper,
+                ..Walk::NONE
+            },
+        };
+        if w.found == Found::Helper {
+            self.deps.truncate(at);
+            self.e.sites.deps_used.truncate(at);
+        }
+        w.deps = (at as u32, (self.deps.len() - at) as u32);
+        w
+    }
+
+    /// `SELF`: `R[a+4] = R[b]`, then `R[a] = R[b][K[e]]` on the same record.
+    pub(super) fn self_(&mut self, i: Instruction) {
+        let recv = self.reg(i.b());
+        self.set(i.a() + 4, recv);
+        self.getfield(i);
     }
 
     /// `R[a] = recv[K[e]]`.

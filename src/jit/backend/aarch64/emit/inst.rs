@@ -151,6 +151,12 @@ impl Em<'_> {
                 self.a.b_cond(cc, self.exit_labels[imm as usize]);
             }
             MOp::BExit => self.a.b(self.exit_labels[imm as usize]),
+            // The next instruction is the patch point (`Asm::patch_point`).
+            MOp::LazyExit => {
+                let l = self.a.new_label();
+                self.a.patch_point(l);
+                self.lazy.push((l, imm));
+            }
             MOp::Call => (self.a).bl_far(crate::jit::helpers::address(Helper::of(imm as u16))),
             MOp::CallCold => (self.a).bl_far(abi::cold_address(Helper::of(imm as u16))),
             MOp::CallEntry => self.a.blr(self.r(i, 0)),

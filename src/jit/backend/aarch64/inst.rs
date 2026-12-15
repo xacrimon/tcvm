@@ -220,6 +220,10 @@ mops! {
     // list is their frame state's values.
     BCondExit [IMM START LEN]  AnyLoc None CondExit false false;
     BExit     [IMM START LEN]  AnyLoc None Exit false false;
+    // A lazy exit (section 13, 4b): no instruction; the one after it is the
+    // patch point `Region::invalidate` overwrites with a branch to the exit
+    // in the immediate, the list its frame state's values there.
+    LazyExit  [IMM START LEN]  AnyLoc None Fall false true;
     // A C call of the helper in the immediate: the list is its result, if
     // used, and its operands.
     Call      [IMM START LEN]  CArgs CallerSaved Fall false false;

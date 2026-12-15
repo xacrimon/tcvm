@@ -42,6 +42,8 @@ struct Em<'a> {
     /// The moves of the edges that do not fall through: where the stub is,
     /// the branch and its edge, and where the stub goes on to.
     stubs: Vec<(Label, usize, usize, Label)>,
+    /// Each lazy exit's patch point and exit (`MOp::LazyExit`).
+    lazy: Vec<(Label, u32)>,
     rt: u64,
 }
 
@@ -90,6 +92,7 @@ pub(crate) fn emit(
         region_word: a.new_label(),
         frame: ((FRAME_SPILLS + 8 * out.num_spillslots) as u32).next_multiple_of(16),
         stubs: Vec::new(),
+        lazy: Vec::new(),
         rt,
         v: &s.vcode,
         out,
@@ -142,7 +145,13 @@ pub(crate) fn emit(
     // Where dispatch enters: through `level_enter`, which returns to
     // `level_land`, on to the entry block.
     let dispatch = em.a.new_label();
-    em.a.bind(dispatch);
+    // A region with dependencies: `Region::invalidate` points each entry's
+    // first instruction at its dead stub, and a fast entry's at its miss.
+    if s.lazy {
+        em.a.patch_point(dispatch);
+    } else {
+        em.a.bind(dispatch);
+    }
     em.a.adr(X16, em.labels[0]);
     em.a.b_far(addr!(abi::level_enter));
     // Where a Lua caller enters (`abi::call_miss` for its misses): the
@@ -152,7 +161,11 @@ pub(crate) fn emit(
         let (entry, miss) = (em.a.new_label(), em.a.new_label());
         let (x9, x10) = (Gpr(9), Gpr(10));
         em.a.align(16);
-        em.a.bind(entry);
+        if s.lazy {
+            em.a.patch_point(entry);
+        } else {
+            em.a.bind(entry);
+        }
         em.a.mov_sp(x9, SP);
         em.a.ldr(x10, THREAD, crate::jit::layout::NATIVE_LIMIT as i32);
         em.a.cmp(Sz::X, x9, x10);
@@ -177,7 +190,7 @@ pub(crate) fn emit(
         em.a.b(em.labels[0]);
         em.a.bind(miss);
         em.a.b_far(addr!(abi::call_miss));
-        entry
+        (entry, miss)
     });
     // One stub per exit and the region's exit trampoline, which they share.
     let exit_region = em.a.new_label();
@@ -191,6 +204,15 @@ pub(crate) fn emit(
     em.a.ldr_label(X17, em.region_word);
     em.a.orr_shift(Sz::X, X16, X17, X16, Shift::Lsl, 48);
     em.a.b_far(addr!(abi::exit_common));
+    // An invalidated dispatch entry, entered as a handler: the interpreter
+    // retires the entry and runs the instruction (`jit_dead_entry`).
+    let dead = s.lazy.then(|| {
+        let dead = em.a.new_label();
+        em.a.bind(dead);
+        em.a.ldr_label(INSN, em.region_word);
+        em.a.b_far(addr!(crate::jit::jit_dead_entry));
+        dead
+    });
     let at = |l: Label| em.a.label_offset(l) as u32;
     let sites = (s.calls.iter().enumerate())
         .map(|(k, c)| {
@@ -207,8 +229,17 @@ pub(crate) fn emit(
             })
         })
         .collect::<Result<_, Bail>>()?;
+    let mut lazy: Vec<(u32, u32)> = Vec::new();
+    if let Some(dead) = dead {
+        lazy.push((at(dispatch), at(dead)));
+        if let Some((entry, miss)) = fast_entry {
+            lazy.push((at(entry), at(miss)));
+        }
+    }
+    lazy.extend((em.lazy.iter()).map(|&(p, k)| (at(p), at(em.exit_labels[k as usize]))));
     Ok(Emitted {
-        fast_entry: fast_entry.map(at),
+        lazy,
+        fast_entry: fast_entry.map(|(entry, _)| at(entry)),
         sites,
         entry: at(dispatch),
         num_spills: out.num_spillslots as u32,

@@ -23,6 +23,42 @@ pub(super) fn install<'gc>(ctx: Context<'gc>, lib: Table<'gc>) {
     ctx.set_metatable_of(Value::string(LuaString::new(ctx, b"")), Some(mt));
 }
 
+/// The arithmetic metamethods compiled code assumes strings have: the
+/// eight this library installs.
+#[cfg(jit)]
+pub(crate) const ARITH_BITS: crate::env::MetamethodBits = crate::env::MetamethodBits::ADD
+    .union(crate::env::MetamethodBits::SUB)
+    .union(crate::env::MetamethodBits::MUL)
+    .union(crate::env::MetamethodBits::DIV)
+    .union(crate::env::MetamethodBits::MOD)
+    .union(crate::env::MetamethodBits::POW)
+    .union(crate::env::MetamethodBits::IDIV)
+    .union(crate::env::MetamethodBits::UNM);
+
+/// Whether `class` has this library's native for each of `ARITH_BITS`,
+/// which `jit_arith` and `jit_unm` do the work of.
+#[cfg(jit)]
+pub(crate) fn is_library_arith(class: crate::env::MtCache<'_>) -> bool {
+    use crate::env::MetamethodBits as B;
+    let want: [(B, ContFn); 8] = [
+        (B::ADD, arith_add as ContFn),
+        (B::SUB, arith_sub),
+        (B::MUL, arith_mul),
+        (B::MOD, arith_mod),
+        (B::POW, arith_pow),
+        (B::DIV, arith_div),
+        (B::IDIV, arith_idiv),
+        (B::UNM, arith_unm),
+    ];
+    want.iter().all(|&(bit, f)| {
+        let mm = class.mm(bit);
+        match mm.get_function().and_then(|g| g.as_native()) {
+            Some(n) => matches!(n.function, crate::env::function::NativeKind::Cont(g) if std::ptr::fn_addr_eq(g, f)),
+            None => false,
+        }
+    })
+}
+
 type ArithFn<'gc> = fn(&Mutation<'gc>, Value<'gc>, Value<'gc>) -> SlowNum<'gc>;
 
 macro_rules! arith_natives {

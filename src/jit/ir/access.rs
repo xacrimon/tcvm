@@ -8,7 +8,7 @@
 use super::emit::Emitter;
 use super::fields::Field;
 use super::ops::{Cc, ExitTag, HELPER_FAIL_VAL, Helper, Op};
-use super::sites::{Case, FieldSite, Form};
+use super::sites::{Case, FieldSite, Form, Found, Walk};
 use super::types::{Rep, TypeSet};
 use super::{Inst, Val};
 use crate::env::MetamethodBits;
@@ -164,9 +164,51 @@ impl Emitter {
             return self.append(*i);
         }
         let site = self.sites.fields[i.aux as usize];
+        let set = self.fact(recv).set;
+        let tabs = site.n > 0 && set.intersects(TypeSet::TAB);
+        let strs = get && site.string.found != Found::None && set.intersects(TypeSet::STR);
+        match (tabs, strs) {
+            (false, false) if site.pinned => {
+                let tag = ExitTag::Type as u16;
+                self.emit(Op::Deopt, Rep::None, tag, state.0, 0, 0);
+                Val::NONE
+            }
+            (false, false) => self.field_helped(&site, recv, v, state),
+            (true, false) => self.field_tables(&site, recv, v, state),
+            (false, true) => {
+                self.check_type(recv, TypeSet::STR, ExitTag::Type, state);
+                self.inherited(&site, &site.string, recv, state)
+            }
+            (true, true) => {
+                let is = self.emit(Op::IsType, Rep::B1, TypeSet::STR.bits(), recv.0, 0, 0);
+                let mut on = self.new_join::<1>();
+                let (string, table) = self.fork(is, false, false);
+                if self.arm(string) {
+                    let r = self.inherited(&site, &site.string, recv, state);
+                    if !self.cur.is_none() {
+                        self.leave(&mut on, [r]);
+                    }
+                }
+                if self.arm(table) {
+                    let r = self.field_tables(&site, recv, v, state);
+                    if !self.cur.is_none() {
+                        self.leave(&mut on, [r]);
+                    }
+                }
+                self.join(on).map_or(Val::NONE, |[r]| r)
+            }
+        }
+    }
+
+    /// The table arms of a field access: one per shape of the record.
+    fn field_tables(&mut self, site: &FieldSite, recv: Val, v: Val, state: Val) -> Val {
+        let get = v.is_none();
+        let site = *site;
         let n = site.n as usize;
-        if n == 0 || !self.fact(recv).set.intersects(TypeSet::TAB) {
-            return self.field_helped(&site, recv, v, state);
+        if site.pinned && !self.fact(recv).set.intersects(TypeSet::TAB) {
+            let tag = ExitTag::Type as u16;
+            self.emit(Op::Deopt, Rep::None, tag, state.0, 0, 0);
+            return Val::NONE;
         }
         let t = self.check_type(recv, TypeSet::TAB, ExitTag::Type, state);
         let shape = self.load(Field::Shape, t, 0);
@@ -238,6 +280,7 @@ impl Emitter {
                 }
                 Form::Absent if !case.classed => self.k64(Rep::Val, NIL),
                 Form::Absent | Form::Helper => self.field_helped(site, recv, v, state),
+                Form::Inherit => self.inherited(site, &case.walk, recv, state),
                 Form::Transition => bug!("a load that adds a key"),
             };
         }
@@ -286,9 +329,86 @@ impl Emitter {
                 }
             }
             Form::Helper => _ = self.field_helped(site, recv, v, state),
-            Form::Absent => bug!("a store to a key its shape lacks"),
+            Form::Absent | Form::Inherit => bug!("a store to a key its shape lacks"),
         }
         t
+    }
+
+    /// A load the walk answered (`Form::Inherit`, or a string's): the
+    /// value it found, which the region's dependencies keep; a changed
+    /// holder slot loaded; under a volatile class or holder, that load
+    /// behind run-time compares. A nil loaded, or a compare that fails,
+    /// takes the helper in a cold arm.
+    fn inherited(&mut self, site: &FieldSite, w: &Walk, recv: Val, state: Val) -> Val {
+        if !matches!(w.found, Found::Helper | Found::None) {
+            self.sites.use_deps(w.deps);
+        }
+        match w.found {
+            Found::Nil => self.k64(Rep::Val, NIL),
+            Found::Const => self.walk_value(w),
+            Found::Slot => {
+                let h = self.walk_value(w);
+                let hp = self.unboxed(h, TypeSet::TAB);
+                let x = self.slot_load(hp, w.loc);
+                self.or_helped(site, recv, x, state)
+            }
+            Found::Live => {
+                let h = self.walk_value(w);
+                let mut on = self.new_join::<1>();
+                // The class is the receiver's shape's, which never changes.
+                let class = self.k64(Rep::Ptr, w.class);
+                let index = self.load(Field::ClassIndex, class, 0);
+                let same = self.cmp(Op::Cmp, Cc::Eq, index, h);
+                let (go, slow) = self.fork(same, false, true);
+                if self.arm(slow) {
+                    let r = self.field_helped(site, recv, Val::NONE, state);
+                    self.leave(&mut on, [r]);
+                }
+                if self.arm(go) {
+                    let hp = self.unboxed(h, TypeSet::TAB);
+                    let shape = self.load(Field::Shape, hp, 0);
+                    let want = self.k64(Rep::Ptr, w.holder_shape);
+                    self.sites.keep(w.holder_shape);
+                    let same = self.cmp(Op::Cmp, Cc::Eq, shape, want);
+                    let (hit, slow) = self.fork(same, false, true);
+                    if self.arm(slow) {
+                        let r = self.field_helped(site, recv, Val::NONE, state);
+                        self.leave(&mut on, [r]);
+                    }
+                    if self.arm(hit) {
+                        // The slots are this shape's only in this arm.
+                        let base = self.proved(same, true, hp, TypeSet::ANY);
+                        let x = self.slot_load(base, w.loc);
+                        let r = self.or_helped(site, recv, x, state);
+                        self.leave(&mut on, [r]);
+                    }
+                }
+                self.join(on).map_or(Val::NONE, |[r]| r)
+            }
+            Found::Helper | Found::None => self.field_helped(site, recv, Val::NONE, state),
+        }
+    }
+
+    /// The walk's constant: its value, or its holder.
+    fn walk_value(&mut self, w: &Walk) -> Val {
+        if w.index == u32::MAX {
+            self.k64(Rep::Val, w.value)
+        } else {
+            self.emit(Op::KObj, Rep::Val, w.set, w.index, 0, 0)
+        }
+    }
+
+    /// `x`, or where it is nil what the helper's lookup gives, in a cold
+    /// arm: the walk goes on past a nil slot.
+    fn or_helped(&mut self, site: &FieldSite, recv: Val, x: Val, state: Val) -> Val {
+        let nil = self.is_nil(x);
+        let mut on = self.new_join::<1>();
+        let walk = self.fork_or_leave(nil, true, &mut on, [x]);
+        if self.arm(walk) {
+            let found = self.field_helped(site, recv, Val::NONE, state);
+            self.leave(&mut on, [found]);
+        }
+        self.join(on).map_or(x, |[r]| r)
     }
 
     /// A field access by the helper, a store where `v` is one: its result,

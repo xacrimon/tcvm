@@ -75,11 +75,30 @@ struct RLoop {
     params: Vec<(u8, Val)>,
 }
 
+/// What a compile assumes of the runtime, which install registers the
+/// region with where emitted code rests on it (`Sites::deps_used`).
+pub(crate) enum Dep<'gc> {
+    /// The class keeps these metamethods.
+    Class(crate::env::MtCache<'gc>, crate::env::MetamethodBits),
+    /// A watched holder's shape keeps these groups (`jit::deps`).
+    Shape(crate::env::Shape<'gc>, u64),
+    /// The type's metatable stays.
+    TypeMt(Gc<'gc, crate::lua::TypeMt<'gc>>),
+}
+
 struct Builder<'a, 'gc> {
     e: &'a mut Emitter,
     pool: &'a mut Pool,
-    /// For looking a shape's transitions up; nothing is written.
+    /// For the type metatables, and looking a shape's transitions up;
+    /// nothing is written.
+    ctx: crate::Context<'gc>,
     mc: &'a crate::dmm::Mutation<'gc>,
+    /// The dependencies the site records rest on, by `Sites::deps_used`'s
+    /// index.
+    deps: Vec<Dep<'gc>>,
+    /// Whether the strings' arithmetic is the library's, decided at the
+    /// first arithmetic site that saw a string.
+    string_arith: Option<bool>,
     cfg: &'a Cfg,
     proto: Gc<'gc, Prototype<'gc>>,
     loops: Vec<RLoop>,
@@ -112,11 +131,11 @@ struct Builder<'a, 'gc> {
 pub(crate) fn build<'gc>(
     e: &mut Emitter,
     pool: &mut Pool,
-    mc: &crate::dmm::Mutation<'gc>,
+    ctx: crate::Context<'gc>,
     cfg: &Cfg,
     proto: Gc<'gc, Prototype<'gc>>,
     entry_pc: u32,
-) -> (Vec<crate::env::Shape<'gc>>, Vec<Bc>) {
+) -> (Vec<crate::env::Shape<'gc>>, Vec<Bc>, Vec<Dep<'gc>>) {
     let nb = cfg.blocks.len();
     let root = cfg.block_of[entry_pc as usize];
     // The loops around a loop region's own have entries of their own, which
@@ -129,7 +148,10 @@ pub(crate) fn build<'gc>(
     let mut b = Builder {
         e,
         pool,
-        mc,
+        ctx,
+        mc: ctx.mutation(),
+        deps: Vec::new(),
+        string_arith: None,
         cfg,
         proto,
         loops: Vec::new(),
@@ -158,7 +180,7 @@ pub(crate) fn build<'gc>(
         }
         b.block(bb, bb == root, entry_pc);
     }
-    (b.shapes, b.missing)
+    (b.shapes, b.missing, b.deps)
 }
 
 impl Builder<'_, '_> {
@@ -326,7 +348,10 @@ impl Builder<'_, '_> {
         let (a, b, c) = (i.a(), i.b(), i.c());
         let calls = matches!(i.op(), Bc::CALLS | Bc::CALLS_R0 | Bc::CALLS_R1);
         let v = self.reg(if calls { i.e() as u8 } else { a });
-        let (callee, native_cell) = self.known_native(v);
+        let (callee, native_cell) = match self.constant_native(v) {
+            Some(cell) => (v, cell),
+            None => self.known_native(v),
+        };
         if calls || callee != v {
             self.set(a, callee);
         }
@@ -482,6 +507,41 @@ impl Builder<'_, '_> {
         (k, cell)
     }
 
+    /// The cell of the native `callee` is on every path that does not
+    /// leave: a constant, or a field load whose every arm the walk answered
+    /// with that constant (its record pinned so, `FieldSite::pinned`). The
+    /// region's dependencies keep it: no identity check.
+    fn constant_native(&mut self, callee: Val) -> Option<u64> {
+        use crate::jit::ir::sites::{Form, Found};
+        let i = self.e.g.inst(callee);
+        let word = match i.op {
+            Op::KObj => self.pool.words[i.a as usize],
+            Op::GetField => {
+                let site = &self.e.sites.fields[i.aux as usize];
+                let walks = (site.cases[..site.n as usize].iter())
+                    .map(|c| (c.form == Form::Inherit).then_some(c.walk))
+                    .chain((site.string.found != Found::None).then_some(Some(site.string)));
+                let mut word = None;
+                for w in walks {
+                    let w = w.filter(|w| w.found == Found::Const)?;
+                    if word.is_some_and(|x| x != w.value) {
+                        return None;
+                    }
+                    word = Some(w.value);
+                }
+                word?
+            }
+            _ => return None,
+        };
+        // SAFETY: a constant's word, which the pool keeps.
+        let f = unsafe { Value::from_raw(word) };
+        f.get_function()?.as_native()?;
+        if i.op == Op::GetField {
+            self.e.sites.fields[i.aux as usize].pinned = true;
+        }
+        Some(word & crate::vm::frame::PTR_MASK)
+    }
+
     fn deopt(&mut self, tag: ExitTag) {
         if tag == ExitTag::Unsupported {
             self.missing.push(self.cfg.code[self.pc as usize].op());
@@ -610,9 +670,32 @@ impl Builder<'_, '_> {
         }
         for pc in start..end {
             (self.pc, self.state) = (pc, Val::NONE);
-            self.inst(pc, self.cfg.code[pc as usize]);
+            let i = self.cfg.code[pc as usize];
+            self.inst(pc, i);
             if self.e.cur.is_none() || self.e.bail.is_some() {
                 return;
+            }
+            // Where a dependency may break, a frame of an invalidated region
+            // leaves; the emitter keeps the exit only behind a call or a
+            // table-writing helper.
+            if matches!(
+                i.op().unquickened(),
+                Bc::CALL
+                    | Bc::CALL_R0
+                    | Bc::CALL_R1
+                    | Bc::CALLS
+                    | Bc::CALLS_R0
+                    | Bc::CALLS_R1
+                    | Bc::SETFIELD
+                    | Bc::SETTABUP
+                    | Bc::SETTABUP_REF
+                    | Bc::SETTABLE
+                    | Bc::SETLIST
+                    | Bc::LEN
+            ) {
+                let after = self.state_at(pc + 1);
+                let tag = ExitTag::Lazy as u16;
+                self.e.emit(Op::LazyExit, Rep::None, tag, after.0, 0, 0);
             }
         }
         match self.cfg.blocks[bb as usize].succs[..] {
@@ -757,7 +840,42 @@ impl Builder<'_, '_> {
         if mm || bits & fb::MM != 0 {
             aux |= arith::MM;
         }
+        // A string's arm assumes the library's metamethods; without them
+        // the interpreter calls what is there.
+        if (kinds[0] | kinds[1]) & arith::STR != 0 {
+            aux |= if self.string_arith() {
+                arith::STRINGS
+            } else {
+                arith::MM
+            };
+        }
         Some(aux)
+    }
+
+    /// Whether strings' arithmetic is the string library's and numbers have
+    /// no metatable, which the string arm's helper assumes: decided once a
+    /// compile, the dependencies recorded where it holds.
+    fn string_arith(&mut self) -> bool {
+        use crate::env::value::ValueKind;
+        if let Some(ok) = self.string_arith {
+            return ok;
+        }
+        let num = self.ctx.type_metatable_cell(ValueKind::Float);
+        let strs = self.ctx.type_metatable_cell(ValueKind::String);
+        let class = strs.get().and_then(|mt| mt.inner().borrow().mt_cache());
+        let class = class.filter(|c| {
+            !c.is_stale() && !c.is_volatile() && crate::builtin::string::meta::is_library_arith(*c)
+        });
+        let ok = num.get().is_none() && class.is_some();
+        if let Some(c) = class.filter(|_| ok) {
+            let at = self.deps.len() as u32;
+            self.depend(Dep::TypeMt(num));
+            self.depend(Dep::TypeMt(strs));
+            self.depend(Dep::Class(c, crate::builtin::string::meta::ARITH_BITS));
+            self.e.sites.string_arith = (at, 3);
+        }
+        self.string_arith = Some(ok);
+        ok
     }
 
     fn inst(&mut self, pc: u32, i: Instruction) {
@@ -1009,6 +1127,7 @@ impl Builder<'_, '_> {
                 }
                 _ => match i.op().unquickened() {
                     GETFIELD | GETTABUP | GETTABUP_REF => self.getfield(i),
+                    SELF => self.self_(i),
                     SETFIELD | SETTABUP | SETTABUP_REF => self.setfield(i),
                     _ => self.deopt(ExitTag::Unsupported),
                 },

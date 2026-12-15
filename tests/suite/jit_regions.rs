@@ -5839,3 +5839,187 @@ fn natives_allocating_under_collections() {
     compiles_hot(src, false, 2, 2);
     assert_eq!(result_under_gc_stress(src), "60642");
 }
+
+/// `src` gives `want` interpreted and compiled at the second count, and
+/// its compiled regions were invalidated at least `n` times.
+fn invalidates(src: &str, want: &str, n: u64) -> String {
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert!(count(&stats, "jit invalidated") >= n, "{stats}");
+    }
+    stats
+}
+
+/// A method found through `C.__index = C` is the walk's constant: `SELF`
+/// compiles, and redefining the method from a function the compiled loop
+/// calls invalidates the region, whose frame leaves at the lazy exit it
+/// returns into.
+#[test]
+fn an_inherited_method_is_a_constant_until_redefined() {
+    let src = "local C = {}
+        C.__index = C
+        function C.new(x) return setmetatable({x = x}, C) end
+        function C:get() return self.x end
+        local function step(i) if i == 200 then C.get = function(self) return self.x * 10 end end end
+        local o = C.new(3)
+        local s = 0
+        for i = 1, 300 do step(i); s = s + o:get() end
+        return tostring(s)";
+    let stats = invalidates(src, "3627", 1);
+    if JIT {
+        assert_eq!(count(&stats, "jit unsupported SELF"), 0, "{stats}");
+        assert!(count(&stats, "jit exit Lazy") >= 1, "{stats}");
+    }
+}
+
+/// The compiled loop's own store redefines the method: a store to a class's
+/// `__index` table takes the helper, and the lazy exit behind it leaves.
+#[test]
+fn a_store_through_the_helper_invalidates_its_own_region() {
+    let src = "local C = {}
+        C.__index = C
+        function C:get() return self.x end
+        local function g2(self) return self.x * 10 end
+        local o = setmetatable({x = 3}, C)
+        local keys, vals = {}, {}
+        for i = 1, 300 do keys[i], vals[i] = 'pad', 1 end
+        keys[200], vals[200] = 'get', g2
+        local s = 0
+        for i = 1, 300 do C[keys[i]] = vals[i]; s = s + o:get() end
+        return tostring(s)";
+    let stats = invalidates(src, "3627", 1);
+    if JIT {
+        assert!(count(&stats, "jit exit Lazy") >= 1, "{stats}");
+    }
+}
+
+/// A method two levels up, then shadowed one level up, then the class's
+/// `__index` replaced: each change invalidates or fails the run-time
+/// compares, and the output follows.
+#[test]
+fn inherited_methods_follow_their_classes() {
+    let src = "local Base = {} Base.__index = Base
+        function Base:f() return 1 end
+        local D = setmetatable({}, Base) D.__index = D
+        local o = setmetatable({}, D)
+        local E = {} E.__index = E function E:f() return 100 end
+        local function step(i)
+          if i == 100 then function D:f() return 10 end end
+          if i == 200 then D.__index = E end
+        end
+        local s = 0
+        for i = 1, 300 do step(i); s = s + o:f() end
+        return tostring(s)";
+    invalidates(src, "11199", 1);
+}
+
+/// A holder that keeps changing after code depended on it is volatile: the
+/// recompile reads the slot behind run-time compares, which fail to the
+/// helper as keys are added, and stays right.
+#[test]
+fn a_volatile_holder_is_read_behind_compares() {
+    let src = "local C = {} C.__index = C
+        function C:get() return self.x end
+        local o = setmetatable({x = 3}, C)
+        local function step(i)
+          if i % 50 == 0 then C['k' .. i] = i end
+          if i % 70 == 0 then C.get = function(self) return self.x + i end end
+        end
+        local s = 0
+        for i = 1, 600 do step(i); s = s + o:get() end
+        return tostring(s)";
+    invalidates(src, "161960", 1);
+}
+
+/// A key no level holds is nil; a chain past the walk's depth takes the
+/// helper; a cycle raises as the interpreter does.
+#[test]
+fn walks_end_in_nil_the_helper_or_the_loop_error() {
+    let src = "local C = {} C.__index = C
+        local o = setmetatable({}, C)
+        local chain = {v = 7}
+        for k = 1, 9 do chain = setmetatable({}, {__index = chain}) end
+        local A, B = {}, {}
+        setmetatable(A, {__index = B}) setmetatable(B, {__index = A})
+        local nils, deep = 0, 0
+        for i = 1, 300 do
+          if o.missing == nil then nils = nils + 1 end
+          deep = deep + chain.v
+        end
+        local ok, e = pcall(function() local x for i = 1, 3 do x = A.nope end return x end)
+        return nils .. ' ' .. deep .. ' ' .. tostring(ok) .. ' ' .. tostring(e)";
+    let want = "300 2100 false c:12: '__index' chain too long; possible loop";
+    assert_eq!(result(src, false), want);
+    compiles_hot(src, false, 2, 2);
+}
+
+/// String methods through the strings' metatable: replacing one in the
+/// `string` table, then the metatable itself, invalidates.
+#[test]
+fn string_methods_follow_the_string_metatable() {
+    let src = "local s = 'hello'
+        local acc = 0
+        local function step(i)
+          if i == 100 then string.byte = function() return 1000 end end
+          if i == 200 then debug.setmetatable('', {__index = {byte = function() return 5 end, sub = function() return 'zz' end}}) end
+        end
+        for i = 1, 300 do step(i); acc = acc + s:byte(1) + #s:sub(2, 3) end
+        return tostring(acc)";
+    invalidates(src, "111401", 2);
+}
+
+/// Compiled string arithmetic assumes the library's metamethods and no
+/// number metatable: replacing the first, then setting the second,
+/// invalidates (revisit 41).
+#[test]
+fn string_arithmetic_follows_the_metatables() {
+    let src = "local s = '10'
+        local acc = 0
+        local function step(i)
+          if i == 100 then getmetatable('').__add = function() return 7 end end
+          if i == 200 then debug.setmetatable(0, {__add = function() return 9 end}) end
+        end
+        for i = 1, 300 do step(i); acc = acc + (s + i) + (1 + s) end
+        return tostring(acc)";
+    invalidates(src, "10045", 1);
+}
+
+/// Globals through an environment whose `__index` is `_G`
+/// (`GETTABUP_PROTO`).
+#[test]
+fn inherited_globals_compile() {
+    let src = "local env = setmetatable({}, {__index = _G})
+        local f = load('local acc = 0 for i = 1, 300 do acc = acc + math.floor(i / 2) + #string.rep(\"x\", 2) end return tostring(acc)', '=c', 't', env)
+        return f()";
+    assert_eq!(result(src, false), "23100");
+    compiles_hot(src, false, 2, 2);
+}
+
+/// A region invalidated while no frame runs it: its next entry, through
+/// the interpreter's or a compiled caller's, retires it.
+#[test]
+fn an_invalidated_entry_retires_its_region() {
+    let src = "local C = {} C.__index = C function C:get() return 1 end
+        local o = setmetatable({}, C)
+        local function f() local r = o:get() return r end
+        local acc = 0
+        for i = 1, 300 do acc = acc + f() end
+        C.get = function() return 2 end
+        for i = 1, 300 do acc = acc + f() end
+        return tostring(acc)";
+    invalidates(src, "900", 1);
+}
+
+/// A native the walk made constant is called with no identity check.
+#[test]
+fn a_constant_native_method_is_called_without_a_check() {
+    let src = "local s = 'abc' local acc = 0
+        for i = 1, 300 do acc = acc + s:byte(1 + i % 3) end
+        return tostring(acc)";
+    assert_eq!(result(src, false), "29400");
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit exit Const"), 0, "{stats}");
+    }
+}

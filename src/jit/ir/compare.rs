@@ -152,7 +152,7 @@ impl Emitter {
 
     fn order_sides(&self, i: &Inst, a: Val, b: Val) -> (Side, Side, Site) {
         let (low, seen) = (ArithKind::Add as u16, seen(i.aux) & 15);
-        let (a, b) = (self.side(a, seen, low), self.side(b, seen, low));
+        let (a, b) = (self.side(a, seen, low, true), self.side(b, seen, low, true));
         let wide = (a.armed | b.armed) & BIG != 0;
         (a, b, self.site(i, wide))
     }

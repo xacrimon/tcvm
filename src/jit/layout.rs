@@ -61,8 +61,7 @@ pub(crate) const fn type_mt_cell(slot: u8) -> usize {
 }
 pub(crate) const NUMBER_MT_SLOT: u8 = 2;
 pub(crate) const STRING_MT_SLOT: u8 = 3;
-pub(crate) const NUMBER_MT: usize =
-    Gc::<'static, crate::dmm::lock::Lock<Option<crate::env::table::Table<'static>>>>::VALUE_OFFSET;
+pub(crate) const NUMBER_MT: usize = Gc::<'static, crate::lua::TypeMt<'static>>::VALUE_OFFSET;
 
 /// The end of the running thread's stack, from the `thread` register.
 pub(crate) const THREAD_STACK_END: usize =

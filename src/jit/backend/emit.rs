@@ -43,6 +43,9 @@ pub(crate) struct Selected {
     /// Per register, what its value is in a site map, for a region with
     /// calls.
     pub(crate) site_reps: Vec<SiteRep>,
+    /// The compile rests on a dependency: its lazy exits are selected, and
+    /// its entries patchable. Set before selection.
+    pub(crate) lazy: bool,
 }
 
 /// What a value live across a call is in its site map.
@@ -80,6 +83,7 @@ impl Default for Selected {
             calls: Vec::new(),
             homes: Vec::new(),
             site_reps: Vec::new(),
+            lazy: false,
         }
     }
 }
@@ -108,6 +112,9 @@ pub(crate) struct Emitted {
     /// A function region's fast entry (`Region::fast_entry`).
     pub(crate) fast_entry: Option<u32>,
     pub(crate) sites: Vec<SiteOut>,
+    /// What `Region::invalidate` patches: (patch point, target), code
+    /// offsets; the entries' first.
+    pub(crate) lazy: Vec<(u32, u32)>,
 }
 
 /// A call's site after allocation: its return address's offset, and its

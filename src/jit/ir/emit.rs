@@ -140,6 +140,10 @@ pub(crate) struct Emitter {
     list: Vec<Val>,
     /// The compile's site records, lent to the emitter that runs.
     pub(crate) sites: super::sites::Sites,
+    /// A call or a table-writing helper was emitted since the last
+    /// `LazyExit`, or a generic op whose rewrite may emit one: a dependency
+    /// may break there, so the next `LazyExit` is kept (section 13, 4b).
+    lazy_due: bool,
 }
 
 impl Default for Block {
@@ -164,6 +168,7 @@ impl Emitter {
         self.lowered = lowered;
         self.bail = None;
         self.results.clear();
+        self.lazy_due = false;
     }
 
     pub(crate) fn bail(&mut self, why: Bail) {
@@ -634,6 +639,20 @@ impl Emitter {
     pub(super) fn append(&mut self, i: Inst) -> Val {
         if self.lowered && i.op.info().dialect == Dialect::H {
             bug!("high-level {:?} in a low-level graph", i.op);
+        }
+        match i.op {
+            Op::LazyExit if !self.lazy_due => return Val::NONE,
+            Op::LazyExit => self.lazy_due = false,
+            Op::Call | Op::CallEntry | Op::CallLevel | Op::SetField | Op::SetIndex | Op::Len => {
+                self.lazy_due = true
+            }
+            Op::CallHelper => {
+                let tables = Heaps::FIELD | Heaps::ARR | Heaps::LOOKUP;
+                if Helper::of(i.aux).info().writes.intersects(tables) {
+                    self.lazy_due = true;
+                }
+            }
+            _ => {}
         }
         let info = i.op.info();
         let mem = mem_key(&i);

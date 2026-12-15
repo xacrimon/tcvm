@@ -25,6 +25,10 @@ pub(crate) const SEEN_SHIFT: [u32; 2] = [4, 8];
 pub(crate) const OVERFLOWED: u16 = 1 << 12;
 /// A metamethod ran at the site: what is no kind leaves with `Mm`.
 pub(crate) const MM: u16 = 1 << 13;
+/// Strings take the string arm, whose helper converts them as the string
+/// library's metamethods do, on the compile's dependencies that those stay
+/// (`Sites::string_arith`); without it a string is no armed kind.
+pub(crate) const STRINGS: u16 = 1 << 14;
 
 const KINDS: [(u8, TypeSet); 4] = [
     (SMALL, TypeSet::SMALL),
@@ -77,8 +81,8 @@ fn class(low: u16) -> Class {
 }
 
 /// The kinds of a type an arm is made for at a site that saw `seen`: no
-/// bitwise op converts a string.
-fn armed(set: TypeSet, seen: u8, low: u16) -> u8 {
+/// bitwise op converts a string, and none does without `strings`.
+fn armed(set: TypeSet, seen: u8, low: u16, strings: bool) -> u8 {
     let own = kinds_of(set);
     // A type known to be numbers or strings the site never saw as such is
     // what it is: its feedback is stale, and leaving would say nothing.
@@ -88,7 +92,7 @@ fn armed(set: TypeSet, seen: u8, low: u16) -> u8 {
     } else {
         own & seen
     };
-    if class(low) == Class::Int {
+    if class(low) == Class::Int || !strings {
         all & !STR
     } else {
         all
@@ -98,7 +102,13 @@ fn armed(set: TypeSet, seen: u8, low: u16) -> u8 {
 /// Whether operand `k` of a site with this `aux` takes an integer held as
 /// `I64` as it is: one of its armed kinds is the 64-bit integer.
 pub(crate) fn takes_i64(aux: u16, k: usize) -> bool {
-    armed(TypeSet::INT, (aux >> SEEN_SHIFT[k]) as u8 & 15, aux & 15) & BIG != 0
+    armed(
+        TypeSet::INT,
+        (aux >> SEEN_SHIFT[k]) as u8 & 15,
+        aux & 15,
+        false,
+    ) & BIG
+        != 0
 }
 
 /// The types an `Arith` (`b`: its right operand's type) or `Unm` gives,
@@ -106,8 +116,9 @@ pub(crate) fn takes_i64(aux: u16, k: usize) -> bool {
 /// the rewrite and the analysis all go by this.
 pub(crate) fn result(aux: u16, a: TypeSet, b: Option<TypeSet>) -> TypeSet {
     let low = aux & 15;
-    let ka = armed(a, (aux >> SEEN_SHIFT[0]) as u8 & 15, low);
-    let kb = b.map(|b| armed(b, (aux >> SEEN_SHIFT[1]) as u8 & 15, low));
+    let strings = aux & STRINGS != 0;
+    let ka = armed(a, (aux >> SEEN_SHIFT[0]) as u8 & 15, low, strings);
+    let kb = b.map(|b| armed(b, (aux >> SEEN_SHIFT[1]) as u8 & 15, low, strings));
     let both = ka | kb.unwrap_or(0);
     if ka == 0 || kb == Some(0) {
         return TypeSet::empty();
@@ -164,7 +175,7 @@ pub(super) struct Site {
 }
 
 impl Emitter {
-    pub(super) fn side(&self, v: Val, seen: u8, low: u16) -> Side {
+    pub(super) fn side(&self, v: Val, seen: u8, low: u16, strings: bool) -> Side {
         // An integer the copy hands over unboxed.
         if self.g.rep(v) == Rep::I64 {
             return Side {
@@ -174,7 +185,7 @@ impl Emitter {
             };
         }
         let set = self.deciding(v).set;
-        let armed = armed(set, seen, low);
+        let armed = armed(set, seen, low, strings);
         Side {
             v,
             armed,
@@ -196,9 +207,10 @@ impl Emitter {
         }
         let low = i.aux & 15;
         let seen = |k: usize| (i.aux >> SEEN_SHIFT[k]) as u8 & 15;
+        let strings = i.aux & STRINGS != 0;
         let (a, b) = (
-            self.side(a, seen(0), low),
-            self.side(b, seen(if unary { 0 } else { 1 }), low),
+            self.side(a, seen(0), low, strings),
+            self.side(b, seen(if unary { 0 } else { 1 }), low, strings),
         );
         let site = Site {
             low,
@@ -269,6 +281,8 @@ impl Emitter {
     /// The whole op by the helper that converts strings: a boxed number,
     /// or an exit where it fails (the interpreter raises, or calls).
     fn coerced(&mut self, a: Val, b: Val, s: Site) -> Val {
+        let deps = self.sites.string_arith;
+        self.sites.use_deps(deps);
         let boxed = |e: &mut Self, v: Val| match e.g.rep(v) {
             Rep::I64 => e.lower(Op::BoxI64, Rep::Val, 0, v.0, 0, 0),
             _ => v,

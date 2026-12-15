@@ -1143,6 +1143,7 @@ mod fields {
             kind: Kind::ANY,
             expect: 0,
             to: 0,
+            walk: crate::jit::ir::sites::Walk::NONE,
         }
     }
 
@@ -1153,6 +1154,8 @@ mod fields {
             key: 0,
             n: cases.len() as u8,
             cases: all,
+            string: crate::jit::ir::sites::Walk::NONE,
+            pinned: false,
         };
         t.e().sites.field(s).unwrap()
     }
@@ -1589,7 +1592,7 @@ mod lengths_and_loops {
 
 mod arithmetic {
     use super::super::analyse::Analysis;
-    use super::super::arith::{self, BIG, FLOAT, MM, OVERFLOWED, SEEN_SHIFT, SMALL, STR};
+    use super::super::arith::{self, BIG, FLOAT, MM, OVERFLOWED, SEEN_SHIFT, SMALL, STR, STRINGS};
     use super::super::copy::Copy;
     use super::super::types::{Fact, FactFlags};
     use super::*;
@@ -1730,13 +1733,13 @@ mod arithmetic {
         assert!(e.cur.is_none());
     }
 
-    /// A string's arithmetic is the helper's, which converts it; no bitwise
-    /// op converts one.
+    /// A string's arithmetic is the helper's, which converts it, where the
+    /// compile assumes the library's (`STRINGS`); no bitwise op converts one.
     #[test]
     fn strings_take_the_helper() {
         use Op::*;
         let t = start(true);
-        let r = arith(&t, aux(K::Add, STR, SMALL), t.slot(0), t.slot(1));
+        let r = arith(&t, aux(K::Add, STR, SMALL) | STRINGS, t.slot(0), t.slot(1));
         assert_eq!(
             (t.op(r), t.set(r), count(&t, Br)),
             (CallHelper, TypeSet::NUM, 0)
@@ -1744,13 +1747,23 @@ mod arithmetic {
         t.done();
         // Numbers on some runs: the string's arm beside theirs.
         let t = start(true);
-        let r = arith(&t, aux(K::Mul, STR | SMALL, SMALL), t.slot(0), small(&t, 1));
+        let r = arith(
+            &t,
+            aux(K::Mul, STR | SMALL, SMALL) | STRINGS,
+            t.slot(0),
+            small(&t, 1),
+        );
         assert_eq!((count(&t, MulOvf), count(&t, CallHelper)), (1, 1));
         assert_eq!((t.op(r), t.set(r)), (Param, TypeSet::NUM));
         t.done();
         let t = start(true);
         let s = t.emit(KObj, Rep::Val, TypeSet::STR.bits(), Val(0), Val(0), Val(0));
-        arith(&t, aux(K::BOr, STR | SMALL, SMALL), s, t.slot(1));
+        arith(&t, aux(K::BOr, STR | SMALL, SMALL) | STRINGS, s, t.slot(1));
+        assert!(t.e().cur.is_none() && t.e().g.insts.last().unwrap().op == Deopt);
+        // Without the assumption a string is no armed kind: it leaves.
+        let t = start(true);
+        arith(&t, aux(K::Add, STR, SMALL), t.slot(0), t.slot(1));
+        assert_eq!(count(&t, CallHelper), 0);
         assert!(t.e().cur.is_none() && t.e().g.insts.last().unwrap().op == Deopt);
     }
 

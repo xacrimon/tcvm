@@ -57,16 +57,17 @@ mod aarch64 {
     use super::words;
     use crate::jit::backend::aarch64::inst::ROWS;
 
-    /// The frame's open and close; everything else is one instruction, or
-    /// one of selection's and the encoder's agreed cases (section 8.3).
-    const PSEUDO: &str = "Entry Ret";
+    /// The frame's open and close, and the lazy exit's mark, which emits no
+    /// instruction; everything else is one instruction, or one of
+    /// selection's and the encoder's agreed cases (section 8.3).
+    const PSEUDO: &str = "Entry LazyExit Ret";
     const MOP_LIST: &str = "\
         Entry MovImm MovWide FImm LdrSlot StrSlot Ldr Str LdrIdx StrIdx LdrbIdx MovBase \
         MovThread Uxtw Cset Csel AndRR EorRR SdivRR Sxtw NegR MvnR NegsR FNeg Frintm \
         OrrRR AndImm AndWide OrrImm OrrWide TstImm TstWide AddRR SubRR MulRR \
         AddImm SubImm AddsRR SubsRR AddsImm SubsImm CmpRR CmpImm CmnImm CmpSxtw \
         Fcmp LslRR LsrRR AsrRR LslImm LsrImm AsrImm Smull Scvtf Fcvtzs FmovToGpr FmovFromGpr FAdd FSub \
-        FMul FDiv B BCond BCondExit BExit Call CallCold CallEntry CallLevel AddBase SubBase Ret";
+        FMul FDiv B BCond BCondExit BExit LazyExit Call CallCold CallEntry CallLevel AddBase SubBase Ret";
 
     #[test]
     fn machine_opcodes_are_the_listed_ones() {

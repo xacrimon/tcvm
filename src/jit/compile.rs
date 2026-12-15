@@ -272,8 +272,8 @@ pub(crate) fn compile<'gc>(
     pool.words.clear();
     high.metrics = crate::jit::layout::rt_read(ctx, crate::jit::layout::METRICS) as u64;
     high.sites.clear();
-    let (mut shapes, missing) =
-        crate::jit::build::build(high, pool, ctx.mutation(), &cfg, closure.proto, pc);
+    let (mut shapes, missing, deps) =
+        crate::jit::build::build(high, pool, ctx, &cfg, closure.proto, pc);
     #[cfg(feature = "tcvm-dev")]
     for op in missing {
         (ctx.runtime().stats).count(1, || format!("jit unsupported {}", op.name()));
@@ -315,6 +315,7 @@ pub(crate) fn compile<'gc>(
     }
     mark!(1);
     let sel = &mut scratch.selected;
+    sel.lazy = high.sites.any_deps();
     scratch.select.run(&low.g, pool, sel)?;
     mark!(2);
     let out = &(ctx.jit().ra.borrow_mut())
@@ -491,7 +492,7 @@ pub(crate) fn compile<'gc>(
             retired: std::cell::Cell::new(false),
             exit_hot: std::cell::Cell::new(crate::jit::state::EXIT_HOT),
             sites: sites.into_boxed_slice(),
-            lazy: Box::new([]),
+            lazy: std::mem::take(&mut em.lazy).into_boxed_slice(),
             landings: Box::new([]),
             invalidated: std::cell::Cell::new(false),
         },
@@ -500,6 +501,33 @@ pub(crate) fn compile<'gc>(
         em.region_word as usize,
         crate::dmm::Gc::as_ptr(region) as u64,
     );
+    // What the emitted code rests on lists the region, once per object,
+    // which a change invalidates.
+    let mc = ctx.mutation();
+    let mut once: Vec<(usize, &crate::jit::build::Dep<'gc>, u64)> = Vec::new();
+    for (d, _) in deps.iter().zip(&high.sites.deps_used).filter(|(_, u)| **u) {
+        use crate::jit::build::Dep;
+        let (at, groups) = match *d {
+            Dep::Class(c, bits) => (c.as_word() as usize, bits.bits() as u64),
+            Dep::Shape(s, groups) => (s.as_word() as usize, groups),
+            Dep::TypeMt(cell) => (crate::dmm::Gc::as_ptr(cell) as usize, 1),
+        };
+        match once.iter_mut().find(|o| o.0 == at) {
+            Some(o) => o.2 |= groups,
+            None => once.push((at, d, groups)),
+        }
+    }
+    for (_, d, groups) in once {
+        match *d {
+            crate::jit::build::Dep::Class(c, _) => c.depend(
+                mc,
+                region,
+                crate::env::MetamethodBits::from_bits_retain(groups as u32),
+            ),
+            crate::jit::build::Dep::Shape(s, _) => s.depend(mc, region, groups),
+            crate::jit::build::Dep::TypeMt(cell) => crate::lua::TypeMt::depend(cell, mc, region),
+        }
+    }
     Ok(region)
 }
 

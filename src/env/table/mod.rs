@@ -656,7 +656,7 @@ impl SlotLoc {
     }
 
     #[cfg(jit)]
-    pub(crate) fn from_raw(raw: u32) -> Self {
+    pub(crate) const fn from_raw(raw: u32) -> Self {
         SlotLoc(raw)
     }
 }

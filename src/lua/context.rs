@@ -297,6 +297,15 @@ impl<'gc> Context<'gc> {
         unsafe { (crate::dmm::Gc::as_ptr(cell) as *const u64).read() }
     }
 
+    /// The cell of the metatable values of `kind` share (not table or
+    /// userdata).
+    pub(crate) fn type_metatable_cell(
+        self,
+        kind: crate::env::value::ValueKind,
+    ) -> crate::dmm::Gc<'gc, crate::lua::TypeMt<'gc>> {
+        self.state.type_metatable(kind)
+    }
+
     pub(crate) fn number_metatable(self) -> Option<Table<'gc>> {
         self.state
             .type_metatable(crate::lua::ValueKind::Float)
@@ -349,7 +358,8 @@ impl<'gc> Context<'gc> {
             if let Some(mt) = mt {
                 mt.ensure_mt_cache(self);
             }
-            self.state.type_metatable(v.kind()).set(self.mutation(), mt);
+            let cell = self.state.type_metatable(v.kind());
+            crate::lua::TypeMt::set(cell, self.mutation(), mt);
         }
     }
 

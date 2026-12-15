@@ -72,6 +72,9 @@ fields! {
     // A shape's class (null for none), and the class's metamethod bits.
     ShapeClass crate::env::Shape::MT_CACHE_OFFSET, 8 Ptr ANY IMMUTABLE false;
     ClassBits crate::env::MtCache::BITS_OFFSET, 4 I32 ANY META false;
+    // The table a class's `__index` names (any other value: not compared
+    // as one), as a value.
+    ClassIndex crate::env::MtCache::INDEX_OFFSET, 8 Val ANY META false;
     // The frame's function, from the base: its closure under header flags.
     FrameFn  -32,              8 Val FUN FRAME     false;
     // The frame's flags (`vm::frame::flag`), from the base.

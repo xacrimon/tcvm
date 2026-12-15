@@ -22,7 +22,7 @@ use crate::env::{
 use crate::vm::native::{NativeOut, OnOk, Protect, cont, try_out};
 use crate::vm::{IndexChain, walk_index_chain};
 
-mod meta;
+pub(crate) mod meta;
 pub(crate) use meta::one_result;
 mod pack;
 mod pattern;

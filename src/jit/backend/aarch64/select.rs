@@ -605,6 +605,9 @@ impl Sel<'_> {
                 self.compare(a);
             }
             Deopt => self.exit(MOp::BExit, Cond::Eq, a, i.aux),
+            // Nothing can invalidate a region without dependencies.
+            LazyExit if self.out.lazy => self.exit(MOp::LazyExit, Cond::Eq, a, i.aux),
+            LazyExit => {}
             Jump => {
                 self.op(MOp::B, Sz::X, &[]);
                 self.pass(pos, 0, here, Block(i.a));
@@ -816,7 +819,7 @@ impl Sel<'_> {
             for k in (at..end).rev() {
                 let i = self.s.insts[k as usize];
                 let at = self.out.vcode.push(i);
-                if matches!(MOp::of(i.op), MOp::BCondExit | MOp::BExit) {
+                if matches!(MOp::of(i.op), MOp::BCondExit | MOp::BExit | MOp::LazyExit) {
                     self.out.exits[i.ops[0] as usize].inst = at.index() as u32;
                 }
                 if let Some(c) = self.out.calls.iter_mut().find(|c| c.inst == k) {
