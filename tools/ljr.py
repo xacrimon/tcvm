@@ -134,7 +134,6 @@ def main():
     if bad:
         sys.exit(f"ljr.py: unknown modes {','.join(bad)}")
     a.lualua = os.path.abspath(a.lualua)
-    shim = os.path.join(TOOLS, "lualua-shim.lua")
     names = programs(a.suite)
     if a.only:
         want = set(a.only.split(","))
@@ -179,7 +178,7 @@ def main():
             return [a.lua] + ([a.lualua] if nested else []) + [w] + args, env
         if mode == "interp" or mode.endswith("-off"):
             env["TCVM_JIT"] = "off"
-        return [bins[tcvm[mode]], "-f"] + ([shim, a.lualua] if nested else []) + [w] + args, env
+        return [bins[tcvm[mode]], "-f"] + ([a.lualua] if nested else []) + [w] + args, env
 
     for r in range(a.rounds):
         for n in names:
