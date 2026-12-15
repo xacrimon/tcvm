@@ -324,13 +324,12 @@ impl Builder<'_, '_> {
     /// collector keeps.
     fn call(&mut self, i: Instruction) {
         let (a, b, c) = (i.a(), i.b(), i.c());
-        let callee = if matches!(i.op(), Bc::CALLS | Bc::CALLS_R0 | Bc::CALLS_R1) {
-            let v = self.reg(i.e() as u8);
-            self.set(a, v);
-            v
-        } else {
-            self.reg(a)
-        };
+        let calls = matches!(i.op(), Bc::CALLS | Bc::CALLS_R0 | Bc::CALLS_R1);
+        let v = self.reg(if calls { i.e() as u8 } else { a });
+        let (callee, native_cell) = self.known_native(v);
+        if calls || callee != v {
+            self.set(a, callee);
+        }
         let end = match b {
             0 => match self.open_top.take() {
                 Some(t) => t,
@@ -343,6 +342,7 @@ impl Builder<'_, '_> {
             b,
             c,
             pc: self.pc,
+            native_cell,
         }) else {
             return self.e.bail(Bail::TooLarge);
         };
@@ -449,6 +449,37 @@ impl Builder<'_, '_> {
         }
         let at = self.slot_addr(a);
         self.e.emit(Op::Ret, Rep::None, 0, first.0, count.0, at.0);
+    }
+
+    /// The callee of the call at this pc: where the site's callee word names
+    /// one native and no guard on it failed, that native, guarded by an
+    /// identity check (`Const`), and its cell; else `callee` and zero.
+    fn known_native(&mut self, callee: Val) -> (Val, u64) {
+        let pc = self.pc as usize;
+        let Some(word) = self.proto.feedback.callee(pc).map(|c| c.get()) else {
+            return (callee, 0);
+        };
+        if word == 0 || word & 1 != 0 || self.proto.feedback.bits(pc) & fb::CONST_MISS != 0 {
+            return (callee, 0);
+        }
+        // SAFETY: a callee word without bit 0 holds a live function's bits.
+        let f = unsafe { Value::from_raw(word) };
+        if f.get_function().and_then(|f| f.as_native()).is_none() {
+            return (callee, 0);
+        }
+        let cell = word & crate::vm::frame::PTR_MASK;
+        let state = self.state();
+        let k = self.konst(f);
+        let same = self.e.cmp(Op::Cmp, Cc::Eq, callee, k);
+        self.e.emit(
+            Op::Guard,
+            Rep::None,
+            ExitTag::Const as u16,
+            same.0,
+            state.0,
+            u32::MAX,
+        );
+        (k, cell)
     }
 
     fn deopt(&mut self, tag: ExitTag) {

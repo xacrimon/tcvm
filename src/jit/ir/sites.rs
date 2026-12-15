@@ -50,13 +50,15 @@ pub(crate) struct FieldSite {
 }
 
 /// A call (`Op::Call`): the header's slot, the bytecode's argument and
-/// result counts (0 for up to `top`), and its pc.
+/// result counts (0 for up to `top`), and its pc; for a callee the builder
+/// guarded as one native, its cell, else zero.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CallSite {
     pub(crate) a: u8,
     pub(crate) b: u8,
     pub(crate) c: u8,
     pub(crate) pc: u32,
+    pub(crate) native_cell: u64,
 }
 
 #[derive(Default)]

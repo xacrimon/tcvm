@@ -35,6 +35,8 @@ pub(crate) const JUMP_TARGET: usize = JIT + offset_of!(JitRuntime, jump_target);
 /// `JitRuntime::enter` and `jit_enter`, the handlers a level call runs.
 pub(crate) const ENTER: usize = JIT + offset_of!(JitRuntime, enter);
 pub(crate) const JIT_ENTER: usize = JIT + offset_of!(JitRuntime, jit_enter);
+/// `JitRuntime::native_act`, what a native's adapter runs in a level.
+pub(crate) const NATIVE_ACT: usize = JIT + offset_of!(JitRuntime, native_act);
 /// The runtime register's value for `ctx` (the `State`'s address), and the
 /// word at `off` from it.
 pub(crate) fn rt_word(ctx: crate::lua::Context<'_>) -> usize {

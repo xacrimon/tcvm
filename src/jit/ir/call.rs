@@ -1,8 +1,9 @@
 //! A call's rewrite (section 4.5): the arguments to their slots, then the
 //! callee's fast entry where it is a Lua function of fixed arity with one,
-//! else a level's call of the header (`vm::ops::call::enter`), which takes
-//! any callee. Both give the first result, the count and the results
-//! pointer (`Op::Result`).
+//! the native adapter (`abi::native_adapter`) where it is a native, else a
+//! level's call of the header (`vm::ops::call::enter`), which takes any
+//! callee. Each gives the first result, the count and the results pointer
+//! (`Op::Result`).
 
 use super::emit::Emitter;
 use super::fields::Field;
@@ -37,6 +38,25 @@ impl Emitter {
         };
         // The results this call's readers take: the first alone, or all three.
         let all = site.c == 0 || site.c > 2;
+        // Every native's entry is the adapter.
+        let adapter = crate::jit::backend::target::abi::native_adapter as *const () as u64;
+        // A native the builder guarded: its cell is a constant.
+        if site.native_cell != 0 {
+            let cell = self.k64(Rep::Ptr, site.native_cell);
+            self.emit(
+                Op::Store,
+                Rep::None,
+                Field::HdrCell as u16,
+                base.0,
+                cell.0,
+                a,
+            );
+            let entry = self.k64(Rep::Ptr, adapter);
+            let t = self.emit(Op::CallEntry, Rep::Val, a as u16, entry.0, count.0, fs.0);
+            let [first, n, at] = self.results(t, all);
+            self.results.push([first, n, at]);
+            return first;
+        }
         let mut on = self.new_join::<3>();
         // Every test that fails goes to one level's call.
         let mut slow = self.new_join::<0>();
@@ -45,10 +65,12 @@ impl Emitter {
         if self.arm(fun) {
             let f = self.proved(is_fn, true, callee, TypeSet::FUN);
             let p = self.unboxed(f, TypeSet::FUN);
+            // Word 0 for either arm; the level's call writes it again.
+            self.emit(Op::Store, Rep::None, Field::HdrCell as u16, base.0, p.0, a);
             let kind = self.load(Field::FnKind, p, 0);
             let zero = self.k32(Rep::I32, 0);
             let fixed = self.cmp(Op::Cmp, Cc::Eq, kind, zero);
-            let lua = self.fork_or_leave(fixed, false, &mut slow, []);
+            let (lua, other) = self.fork(fixed, false, false);
             if self.arm(lua) {
                 let proto = self.load(Field::FnProto, p, 0);
                 let entry = self.load(Field::ProtoFast, proto, 0);
@@ -56,7 +78,6 @@ impl Emitter {
                 let has = self.cmp(Op::Cmp, Cc::Ne, entry, null);
                 let fast = self.fork_or_leave(has, false, &mut slow, []);
                 if self.arm(fast) {
-                    self.emit(Op::Store, Rep::None, Field::HdrCell as u16, base.0, p.0, a);
                     let flags = self.k64(Rep::I64, 0);
                     self.emit(
                         Op::Store,
@@ -66,6 +87,19 @@ impl Emitter {
                         flags.0,
                         a,
                     );
+                    let t = self.emit(Op::CallEntry, Rep::Val, a as u16, entry.0, count.0, fs.0);
+                    let r = self.results(t, all);
+                    self.leave(&mut on, r);
+                }
+            }
+            if self.arm(other) {
+                // A vararg Lua function (1) goes to the level; a native, whose
+                // byte is its niche, to its entry. Word 1 is the adapter's.
+                let one = self.k32(Rep::I32, 1);
+                let native = self.cmp(Op::Cmp, Cc::Ne, kind, one);
+                let n = self.fork_or_leave(native, false, &mut slow, []);
+                if self.arm(n) {
+                    let entry = self.k64(Rep::Ptr, adapter);
                     let t = self.emit(Op::CallEntry, Rep::Val, a as u16, entry.0, count.0, fs.0);
                     let r = self.results(t, all);
                     self.leave(&mut on, r);

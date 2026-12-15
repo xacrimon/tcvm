@@ -571,8 +571,24 @@ fn check_number_slow<'gc>(
 
 /// Coerce `v` to an integer, mirroring `luaL_checkinteger`: integers pass
 /// through, floats must be exactly integral, numeric strings are parsed. A
-/// non-integral number is reported distinctly from a non-number.
+/// non-integral number is reported distinctly from a non-number. Small
+/// integers are inlined; the rest stays out of line, as in [`check_number`].
+#[inline(always)]
 pub(crate) fn check_integer<'gc>(
+    ctx: Context<'gc>,
+    v: Value<'gc>,
+    fname: &str,
+    n: usize,
+) -> Result<i64, Error<'gc>> {
+    if let Some(i) = v.get_small() {
+        return Ok(i64::from(i));
+    }
+    check_integer_slow(ctx, v, fname, n)
+}
+
+#[cold]
+#[inline(never)]
+fn check_integer_slow<'gc>(
     ctx: Context<'gc>,
     v: Value<'gc>,
     fname: &str,
@@ -604,8 +620,24 @@ pub(crate) fn to_lstring<'gc>(ctx: Context<'gc>, v: Value<'gc>) -> Option<LuaStr
     }
 }
 
-/// `luaL_checkstring`: a string, or a number converted.
+/// `luaL_checkstring`: a string, or a number converted. Strings are
+/// inlined; the conversion and the error stay out of line.
+#[inline(always)]
 pub(crate) fn check_string<'gc>(
+    ctx: Context<'gc>,
+    v: Value<'gc>,
+    fname: &str,
+    n: usize,
+) -> Result<LuaString<'gc>, Error<'gc>> {
+    if let Some(s) = v.get_string() {
+        return Ok(s);
+    }
+    check_string_slow(ctx, v, fname, n)
+}
+
+#[cold]
+#[inline(never)]
+fn check_string_slow<'gc>(
     ctx: Context<'gc>,
     v: Value<'gc>,
     fname: &str,

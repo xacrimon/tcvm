@@ -16,7 +16,7 @@ use crate::instruction::TFOR_VARS;
 use crate::jit::ir::ops::{HELPER_FAIL_VAL, Helper};
 use crate::lua::{Context, State};
 use crate::vm::frame::{self, NativeHdr, land_results};
-use crate::vm::native::{caught, continued, invoke, ok, set_wait, tag};
+use crate::vm::native::{NativeOut, caught, continued, invoke, ok, set_wait, tag};
 use crate::vm::num::{self, ArithOp, SlowNum};
 use crate::vm::ops::control::{close_upvalues, new_closure, vararg_get, vararg_table};
 use crate::vm::ops::meta::{
@@ -675,7 +675,7 @@ pub(crate) struct NativeRet {
 }
 
 /// Run the native `nc` on its `nargs` arguments at `w` for compiled code, from
-/// `abi::native_entry`: its header as `native_call` writes it, returning
+/// the coroutine switches: its header as `native_call` writes it, returning
 /// through `ret_shim`. A collection owed after a plain return parks here: the
 /// call's site names what the caller keeps. So does a resume or a yield, which
 /// switches threads here and goes on as `drive` would while what comes back is
@@ -708,21 +708,70 @@ pub(crate) unsafe extern "C-unwind" fn jit_call_native(
     ts.top = win + nargs;
     let out = invoke(ctx, ts, nc, win);
     if out.tag() == tag::RETURN {
-        return returned(ctx, win);
+        return returned(ctx, w, win);
     }
     shim_drive(ctx, w, nc, out)
 }
 
-/// A native's plain return of `win .. top` to compiled code, after the
-/// collection it may owe.
+/// Run the native whose function's cell is `cell` on its `nargs` arguments
+/// at `w` for compiled code, from `abi::native_adapter`: word 0 is the cell,
+/// which the call wrote; word 1 marks the frame for walks (`ret_shim`). A
+/// plain return gives the first result and the count, a resume or a yield is
+/// done here (`shim_drive`), and any other outcome gives `{out, u64::MAX}`
+/// with word 1 `ret_to_native`, for the adapter's level. A panic in the
+/// native unwinds through the adapter into the compiled caller.
+pub(crate) unsafe extern "C-unwind" fn jit_native(
+    rt: *const State<'static>,
+    w: *mut Value<'static>,
+    nargs: usize,
+    cell: usize,
+    ts: *mut ThreadState<'static>,
+) -> NativeRet {
+    let ctx = unsafe { Context::from_state(rt) };
+    let t = unsafe { &mut *ts };
+    // SAFETY: word 0 is a native function's cell.
+    let nc =
+        unsafe { &*((cell + crate::env::function::FN_NATIVE) as *const NativeClosure<'static>) };
+    let h = unsafe { w.sub(frame::HDR).cast::<u64>() };
+    unsafe {
+        h.add(1)
+            .write(crate::vm::stack::ret_shim_bits() | frame::flag::NATIVE)
+    };
+    t.top_base = w;
+    let win = t.slot_index(w);
+    t.top = win + nargs;
+    let out = match nc.function {
+        crate::env::function::NativeKind::Plain(f) => {
+            match f(ctx, nc, crate::env::function::Stack::new(t, win)) {
+                Ok(()) if !unsafe { &*ts }.native_overflowed() => return returned(ctx, w, win),
+                Ok(()) => NativeOut::error(crate::vm::native::native_overflow(ctx)),
+                Err(e) => NativeOut::error(e),
+            }
+        }
+        _ => invoke(ctx, t, nc, win),
+    };
+    if out.tag() == tag::RETURN {
+        return returned(ctx, w, win);
+    }
+    let r = shim_drive(ctx, w, nc, out);
+    if r.n == u64::MAX {
+        let ret = crate::vm::abi::handler_bits(crate::jit::backend::target::abi::ret_to_native);
+        unsafe { h.add(1).write((h.add(1).read() & frame::flag::MASK) | ret) };
+    }
+    r
+}
+
+/// A native's plain return of `win .. top` (`w` the window) to compiled code,
+/// after the collection it may owe.
 #[inline(always)]
-fn returned(ctx: Context<'_>, win: usize) -> NativeRet {
+fn returned(ctx: Context<'_>, w: *mut Value<'_>, win: usize) -> NativeRet {
     if ctx.gc_due() {
         crate::vm::stack::park(ctx, crate::vm::stack::Park::Gc);
     }
     let ts = unsafe { &*ctx.thread_ptr() };
     let n = ts.top - win;
-    let first = if n == 0 { Value::nil() } else { ts.stack[win] };
+    // SAFETY: the stack never moves, and a result is at `w` when `n > 0`.
+    let first = if n == 0 { Value::nil() } else { unsafe { *w } };
     NativeRet {
         first: first.to_raw(),
         n: n as u64,
@@ -785,7 +834,7 @@ fn shim_drive<'gc>(
             }
         };
     }
-    returned(ctx, win)
+    returned(ctx, w, win)
 }
 
 /// `NativeRet::n` from the coroutine switches for a switch to the thread in

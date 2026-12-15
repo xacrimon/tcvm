@@ -5711,3 +5711,131 @@ fn values_across_calls_survive_collections() {
     });
     assert_eq!(got, "465");
 }
+
+/// `src`'s string result with calls compiled at their second count, inlining
+/// off and the collector running at every chance.
+fn result_under_gc_stress(src: &str) -> String {
+    let mut lua = Lua::new();
+    lua.set_jit_hot(2, 2);
+    lua.set_jit_inline(false);
+    lua.set_gc_stress(7);
+    lua.load_all();
+    let ex = start_on(&mut lua, src);
+    lua.finish(&ex)
+        .unwrap_or_else(|e| panic!("{src:?} failed: {e:?}"));
+    lua.enter(|ctx| {
+        let v: Value = ctx.fetch(&ex).take_result(ctx).expect("one result");
+        String::from_utf8_lossy(v.get_string().expect("a string result").as_bytes()).into_owned()
+    })
+}
+
+/// Natives called from compiled code through the adapter: a site that saw
+/// two natives (the kind test's native arm) and sites that saw one (the
+/// identity check), with 0, 1, 2 and all results, and all of one native's
+/// results as another's arguments.
+#[test]
+fn natives_are_called_through_the_adapter() {
+    let src = "local s = 'abcdef'
+        local pick = {string.byte, string.len}
+        local acc = 0
+        for i = 1, 300 do
+          local f = pick[i % 2 + 1]
+          local x, y = f(s, 1, 2)
+          acc = acc + x + (y or 0)
+          acc = acc + select('#', string.byte(s, 1, i % 4))
+          acc = acc + math.max(string.byte(s, 1, 3))
+          string.len(s)
+        end
+        return tostring(acc)";
+    assert_eq!(result(src, false), "60300");
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit unsupported CALL"), 0, "{stats}");
+    }
+}
+
+/// A site that saw one native checks the callee is that native; another
+/// callee there leaves (`Const`) and the region is compiled again without
+/// the check.
+#[test]
+fn a_known_native_is_checked_by_identity() {
+    let src = "local fns = {math.max, math.min}
+        local acc = 0
+        for i = 1, 300 do
+          acc = acc + fns[1 + i // 200](i, 150)
+        end
+        return tostring(acc)";
+    assert_eq!(result(src, false), "46225");
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert!(count(&stats, "jit exit Const") >= 1, "{stats}");
+        assert_eq!(count(&stats, "jit recompiled"), 1, "{stats}");
+    }
+}
+
+/// What a native asks for besides a plain return, from compiled code: an
+/// error with its level's location and an argument error, both caught by a
+/// `pcall` the compiled loop calls; calls back into Lua (`pcall`,
+/// `table.sort`'s comparator).
+#[test]
+fn natives_raise_and_call_back_from_compiled_code() {
+    let src = "local function chk(x) if x % 100 == 0 then error('bad ' .. x, 2) end return x end
+        local function run(i) local r = chk(i) return r end
+        local function bad(i) return math.ult(i, 5) end
+        local msgs, acc = {}, 0
+        for i = 1, 300 do
+          local ok, e = pcall(run, i)
+          if ok then acc = acc + e else msgs[#msgs + 1] = e end
+          local ok2, e2 = pcall(bad, i % 150 == 0 and 'x' or i)
+          if not ok2 then msgs[#msgs + 1] = e2 end
+          local t = {3, 1, 2, i % 7}
+          table.sort(t, function(a, b) return a > b end)
+          acc = acc + t[1] - t[4]
+        end
+        return acc .. ' ' .. table.concat(msgs, '|')";
+    let ult = "c:3: bad argument #1 to 'ult' (number expected, got string)";
+    let want = format!("45450 c:2: bad 100|{ult}|c:2: bad 200|c:2: bad 300|{ult}");
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit compiled FUNC"), 3, "{stats}");
+    }
+}
+
+/// A resume and yields from compiled code, which the adapter does in place:
+/// a `coroutine.wrap` generator called from a compiled loop, and a compiled
+/// loop inside a coroutine yielding to a compiled resumer.
+#[test]
+fn natives_resume_and_yield_from_compiled_code() {
+    let src = "local gen = coroutine.wrap(function() for i = 1, 1e9 do coroutine.yield(i) end end)
+        local acc = 0
+        for i = 1, 300 do acc = acc + gen() end
+        local co = coroutine.create(function(n)
+          local s = 0
+          for i = 1, n do s = s + coroutine.yield(i) end
+          return s
+        end)
+        local _, v = coroutine.resume(co, 300)
+        while coroutine.status(co) ~= 'dead' do _, v = coroutine.resume(co, v) end
+        return acc .. ' ' .. tostring(v)";
+    assert_eq!(result(src, false), "45150 45150");
+    compiles_hot(src, false, 2, 2);
+}
+
+/// Natives that allocate, called from a compiled loop that keeps a table and
+/// strings across the calls, under collections at every chance: the adapter
+/// parks for the collection with the call's site naming what lives across.
+#[test]
+fn natives_allocating_under_collections() {
+    let src = "local acc = 0
+        for i = 1, 300 do
+          local t = {i}
+          local s = string.rep('x', i % 50)
+          local u = tostring(i) .. s
+          acc = acc + t[1] + #s + #u
+        end
+        return tostring(acc)";
+    assert_eq!(result(src, false), "60642");
+    compiles_hot(src, false, 2, 2);
+    assert_eq!(result_under_gc_stress(src), "60642");
+}

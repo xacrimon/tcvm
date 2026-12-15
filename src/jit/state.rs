@@ -183,9 +183,11 @@ pub(crate) struct JitRuntime {
     /// What `abi::level_jump` branches to.
     pub(crate) jump_target: Cell<usize>,
     /// The handlers a level call runs: `CallLevel`'s (`vm::ops::call::enter`)
-    /// and a missed call's (`jit::jit_enter`).
+    /// and a missed call's (`jit::jit_enter`); and what a native's adapter
+    /// runs for an outcome other than a plain return (`vm::native::native_act`).
     pub(crate) enter: usize,
     pub(crate) jit_enter: usize,
+    pub(crate) native_act: usize,
     /// Compiles that failed on a verifier or backend error, not a refusal
     /// (`Lua::jit_internal_errors`).
     #[cfg(feature = "tcvm-dev")]
@@ -227,6 +229,7 @@ impl JitRuntime {
             jump_target: Cell::new(0),
             enter: crate::vm::ops::call::enter as *const () as usize,
             jit_enter: crate::jit::jit_enter as *const () as usize,
+            native_act: crate::vm::native::native_act as *const () as usize,
             #[cfg(feature = "tcvm-dev")]
             internal_errors: Cell::new(0),
         };

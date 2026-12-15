@@ -621,21 +621,65 @@ pub(crate) extern "rust-preserve-none" fn ret_shim<'gc>(
     core::arch::naked_asm!("brk #0xf1")
 }
 
-/// Compiled code's call of a native, with `jit_call_native`'s arguments:
-/// records the caller's frame pointer and return address in the thread (x25)
-/// for walks, and goes on in `jit_call_native`, which returns to the caller.
+/// `CallEntry`'s target for every native (`NativeClosure::jit_entry`), with
+/// `BASE` the window, word 0 the function's cell and the count in x20: records
+/// the caller's frame pointer and return address in the thread for walks
+/// (`ret_shim`), runs `jit_native`, and returns as a compiled callee does (the
+/// first result in x0, the count in x20, the results at x21). Another outcome
+/// goes on in a level running `native_act` on the native's frame, returning to
+/// the call's return address through `ret_to_native`, as `call_miss` does.
 #[unsafe(naked)]
-pub(crate) unsafe extern "C" fn native_entry() {
+pub(crate) unsafe extern "C" fn native_adapter() {
     core::arch::naked_asm!(
+        ".cfi_startproc",
         "stp x29, x30, [x25, #{shim}]",
-        "b {body}",
+        "stp x29, x30, [sp, #-16]!",
+        ".cfi_def_cfa_offset 16",
+        ".cfi_offset x29, -16",
+        ".cfi_offset x30, -8",
+        "mov x29, sp",
+        "ldr x0, [x25, #{record}]",
+        "ldr x0, [x0, #{rt_of_level}]",
+        "mov x1, x22",
+        "mov x2, x20",
+        "ldur x3, [x22, #-32]",
+        "mov x4, x25",
+        "bl {body}",
+        "cmn x1, #1",
+        "b.eq 1f",
+        "mov x20, x1",
+        "mov x21, x22",
+        ".cfi_remember_state",
+        "ldp x29, x30, [sp], #16",
+        ".cfi_def_cfa_offset 0",
+        ".cfi_restore x29",
+        ".cfi_restore x30",
+        "ret",
+        ".cfi_restore_state",
+        "1:",
+        "mov x20, x0",
+        "ldp x29, x30, [sp], #16",
+        ".cfi_def_cfa_offset 0",
+        ".cfi_restore x29",
+        ".cfi_restore x30",
+        "sub x21, x22, #32",
+        "mov x17, x22",
+        "ldr x23, [x25, #{record}]",
+        "ldr x23, [x23, #{rt_of_level}]",
+        "ldr x16, [x23, #{native_act}]",
+        "b {jit_level}",
+        ".cfi_endproc",
         shim = const crate::jit::layout::SHIM,
-        body = sym crate::jit::helpers::jit_call_native,
+        record = const crate::jit::layout::RECORD,
+        rt_of_level = const RT_OF_LEVEL,
+        native_act = const crate::jit::layout::NATIVE_ACT,
+        body = sym crate::jit::helpers::jit_native,
+        jit_level = sym jit_level,
     )
 }
 
 /// Compiled code's call of a coroutine builtin (`coro::Switch`), with
-/// `jit_call_native`'s arguments, recording the caller as `native_entry` does.
+/// `jit_call_native`'s arguments, recording the caller as `native_adapter` does.
 /// The switch function either ran the native, whose result goes back, or names
 /// the thread to switch to: this one then waits at its switch point, `BASE` and
 /// `CLOSURE` in the frame, and when switched back to returns what the landing
