@@ -7,12 +7,13 @@ use crate::jit::backend::reg::Allocation;
 #[cfg(test)]
 use crate::jit::backend::reg::{Inst, PReg, ProgPoint, RegClass, VReg};
 #[cfg(test)]
-use crate::jit::backend::vcode::{CAbi, Clobbers, Flow, List, MInst, Pin, Row};
-use crate::jit::backend::vcode::{Constraint, Remat, Slot, VCode};
+use crate::jit::backend::vcode::{CAbi, Clobbers, Flow, MInst, Pin, Row};
+use crate::jit::backend::vcode::{Constraint, List, Remat, Slot, VCode};
 
-/// Format 4: instruction records, the pool and the opcode table they are
-/// read through. Earlier formats held operand lists and are refused.
-const MAGIC: u32 = 0x5241_0004;
+/// Format 5: instruction records, the pool and the opcode table they are
+/// read through, the pinned lists' registers and the allocatable set with
+/// it. Earlier formats are refused.
+const MAGIC: u32 = 0x5241_0005;
 
 fn slot_bits(s: Slot) -> u32 {
     match s {
@@ -81,10 +82,20 @@ pub(crate) fn write(f: &VCode, env: &Env, order: &[u32], hot: usize, out: &Outpu
     }
     w.list(env.c.ret.iter().map(|r| r.index() as u32));
     w.list(env.c.caller_saved.into_iter().map(|r| r.index() as u32));
+    w.list(env.c.allocatable.into_iter().map(|r| r.index() as u32));
     w.u32(f.rows.len() as u32);
     for row in f.rows {
         w.list(row.slots.iter().map(|&s| slot_bits(s)));
-        w.u32(row.list as u32);
+        match row.list {
+            List::None => w.u32(0),
+            List::CArgs => w.u32(1),
+            List::AnyLoc => w.u32(2),
+            List::Pinned(p) => {
+                w.u32(3);
+                w.list(p.defs.iter().map(|r| r.index() as u32));
+                w.list(p.uses.iter().map(|r| r.index() as u32));
+            }
+        }
         w.u32(row.clobbers as u32);
         w.u32(row.flow as u32);
         w.u32(row.remat as u32 | (row.pseudo as u32) << 1);
@@ -182,6 +193,7 @@ pub(crate) fn read(d: &[u8]) -> Result<Case, String> {
     let args: Vec<Vec<PReg>> = (0..2).map(|_| r.list().map(preg).collect()).collect();
     let ret: Vec<PReg> = r.list().map(preg).collect();
     let caller_saved: PRegSet = r.list().map(preg).collect();
+    let allocatable: PRegSet = r.list().map(preg).collect();
     let env = Env {
         regs,
         scratch: [s[0], s[1]],
@@ -190,17 +202,32 @@ pub(crate) fn read(d: &[u8]) -> Result<Case, String> {
             args: [0, 1].map(|c| std::array::from_fn(|k| args[c][k])),
             ret: [ret[0], ret[1]],
             caller_saved,
+            allocatable,
         },
     };
     let rows: Vec<Row> = (0..r.u32())
         .map(|_| {
             let slots: Vec<Slot> = r.list().map(slot).collect();
-            let (list, clobbers, flow, flags) = (r.u32(), r.u32(), r.u32(), r.u32());
+            let list = match r.u32() {
+                0 => List::None,
+                1 => List::CArgs,
+                2 => List::AnyLoc,
+                _ => {
+                    let defs: Vec<PReg> = r.list().map(preg).collect();
+                    let uses: Vec<PReg> = r.list().map(preg).collect();
+                    List::Pinned(Box::leak(Box::new(crate::jit::backend::vcode::Pins {
+                        defs: defs.leak(),
+                        uses: uses.leak(),
+                    })))
+                }
+            };
+            let (clobbers, flow, flags) = (r.u32(), r.u32(), r.u32());
             Row {
                 name: "",
                 slots: [slots[0], slots[1], slots[2]],
-                list: [List::None, List::CArgs, List::AnyLoc][list as usize],
-                clobbers: [Clobbers::None, Clobbers::CallerSaved][clobbers as usize],
+                list,
+                clobbers: [Clobbers::None, Clobbers::CallerSaved, Clobbers::Allocatable]
+                    [clobbers as usize],
                 flow: [
                     Flow::Fall,
                     Flow::Jump,

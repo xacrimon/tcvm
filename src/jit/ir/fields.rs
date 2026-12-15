@@ -83,6 +83,26 @@ fields! {
     // Where a cell's value is (a stack slot while open), and the value there.
     CellAt   crate::env::function::UpvalueCell::V_OFFSET, 8 Ptr ANY UPVAL false;
     CellValue 0,               8 Val ANY UPVAL     false;
+    // The header a call writes, from the base by its slot `a` (the
+    // caller's slots `a` to `a + 3`, `vm::frame`): a fast call's word 0, the function's cell,
+    // then the continuation and flags, the caller's base and its pc. In the
+    // frame's heap, which every call writes: a slot's knowledge outlives
+    // them where the call's homes keep it.
+    HdrCell  0,                8 Ptr ANY FRAME     true;
+    HdrRet   8,                8 I64 ANY FRAME     true;
+    HdrCaller 16,              8 Ptr ANY FRAME     true;
+    HdrPc    24,               8 I64 ANY FRAME     true;
+    // A function's kind byte (0 a Lua function of fixed arity, 1 a vararg
+    // one, another a native's), its prototype, and the prototype's fast
+    // entry, which changes only while no compiled code runs.
+    FnKind   layout::FN_IS_VARARG, 1 I32 ANY IMMUTABLE false;
+    FnProto  layout::FN_PROTO, 8 Ptr ANY IMMUTABLE false;
+    ProtoFast layout::PROTO_FAST, 8 Ptr ANY FRAME  false;
+    // A call's result, from its results pointer (`LoadIdx`).
+    StackItem 0,               8 Val ANY FRAME     false;
+    // The thread's first slot and its `top`, a slot's index.
+    ThreadStack layout::THREAD_STACK, 8 Ptr ANY IMMUTABLE false;
+    ThreadTop layout::THREAD_TOP, 8 I64 ANY FRAME  false;
     // The collector's allocation counter and its threshold, from the
     // arena's metrics.
     GcUsed   layout::GC_CHECK, 8 I64 ANY GC        false;

@@ -102,6 +102,9 @@ struct Builder<'a, 'gc> {
     shapes: Vec<crate::env::Shape<'gc>>,
     /// The instructions compiled as a deopt for want of code.
     missing: Vec<Bc>,
+    /// Where the values up to the thread's `top` start, after a call that
+    /// wanted all its results: for the instruction that takes them.
+    open_top: Option<u8>,
 }
 
 /// Build the region of `proto` entered at `entry_pc` into `e`, which was
@@ -139,6 +142,7 @@ pub(crate) fn build<'gc>(
         state: Val::NONE,
         shapes: Vec::new(),
         missing: Vec::new(),
+        open_top: None,
     };
     // A captured register lives in its slot, which the closures holding it
     // read and write: registers here are values only.
@@ -308,6 +312,145 @@ impl Builder<'_, '_> {
             .frame_state(pc, ExitKind::Before, Val::NONE, &entries)
     }
 
+    /// The address of register `r`'s slot.
+    fn slot_addr(&mut self, r: u8) -> Val {
+        let base = self.e.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
+        let k = self.e.k64(Rep::I64, 8 * r as u64);
+        self.e.op2(Op::Add, Rep::I64, base, k)
+    }
+
+    /// A Lua call (section 4.5): its state names the registers below the
+    /// header that outlive it and whose slots hold them, which the
+    /// collector keeps.
+    fn call(&mut self, i: Instruction) {
+        let (a, b, c) = (i.a(), i.b(), i.c());
+        let callee = if matches!(i.op(), Bc::CALLS | Bc::CALLS_R0 | Bc::CALLS_R1) {
+            let v = self.reg(i.e() as u8);
+            self.set(a, v);
+            v
+        } else {
+            self.reg(a)
+        };
+        let end = match b {
+            0 => match self.open_top.take() {
+                Some(t) => t,
+                None => return self.deopt(ExitTag::Unsupported),
+            },
+            _ => a + 4 + (b - 1),
+        };
+        let Some(site) = self.e.sites.call(crate::jit::ir::sites::CallSite {
+            a,
+            b,
+            c,
+            pc: self.pc,
+        }) else {
+            return self.e.bail(Bail::TooLarge);
+        };
+        let after = self.cfg.live_in[self.pc as usize + 1];
+        let entries: Vec<(u32, Val)> = (after.iter().filter(|&r| r < a as usize))
+            .map(|r| {
+                let v = self.reg(r as u8);
+                let home = self.e.slot_holds(r as u16, v);
+                (r as u32 | if home { HOME } else { 0 }, v)
+            })
+            .collect();
+        let fs = (self.e).frame_state(self.pc, ExitKind::Before, Val::NONE, &entries);
+        let at = self.e.g.extra.len() as u32;
+        self.e.g.extra.push(callee.0);
+        for r in a + 4..end {
+            let v = self.reg(r);
+            self.e.g.extra.push(v.0);
+        }
+        let n = (end - a - 4) as u32 + 1;
+        let v = self.e.emit(Op::Call, Rep::Val, site, at, n, fs.0);
+        // The header's registers no result lands in hold what the call left
+        // there, which nothing reads; a register live past it all the same
+        // (a conditional move's untaken edge) takes nil.
+        if c != 0 {
+            let nil = self.e.k64(Rep::Val, Value::nil().to_raw());
+            for r in (a + c - 1).max(a)..(a + 4).max(a + c - 1) {
+                if after.contains(r as usize) {
+                    self.set(r, nil);
+                }
+            }
+        }
+        match c {
+            1 => {}
+            2 => self.set(a, v),
+            _ => {
+                let count = self.e.emit(Op::Result, Rep::I64, 1, v.0, 0, 0);
+                let at = self.e.emit(Op::Result, Rep::Ptr, 2, v.0, 0, 0);
+                if c == 0 {
+                    let list = [v, count, at];
+                    self.e.call(Helper::LandResults, a as u32, &list);
+                    // What landed is in the slots, up to `top`.
+                    for r in after.iter().filter(|&r| r >= a as usize) {
+                        let x = self.e.emit(Op::SlotLoad, Rep::Val, r as u16, 0, 0, 0);
+                        self.set(r as u8, x);
+                    }
+                    self.open_top = Some(a);
+                    return;
+                }
+                self.set(a, v);
+                let nil = self.e.k64(Rep::Val, Value::nil().to_raw());
+                for k in 1..c - 1 {
+                    // A word past the results is inside the stack.
+                    let ki = self.e.k64(Rep::I64, k as u64);
+                    let field = crate::jit::ir::fields::Field::StackItem as u16;
+                    let x = self
+                        .e
+                        .emit(Op::LoadIdx, Rep::Val, field, at.0, ki.0, u32::MAX);
+                    let has = self.e.cmp(Op::Cmp, Cc::Gt, count, ki);
+                    let r = self.e.emit(Op::Select, Rep::Val, 0, has.0, x.0, nil.0);
+                    self.set(a + k, r);
+                }
+            }
+        }
+    }
+
+    /// `RETURN` of `b - 1` results from `R[a]` on, or of those up to `top`.
+    fn ret(&mut self, i: Instruction) {
+        let (a, b) = (i.a(), i.b());
+        // What a return would close is the interpreter's to close: a frame
+        // entered mid-way may have it.
+        let base = self.e.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
+        let field = crate::jit::ir::fields::Field::FrameFlags as u16;
+        let flags = self.e.emit(Op::Load, Rep::I64, field, base.0, u32::MAX, 0);
+        let mask = crate::vm::frame::flag::HAS_OPEN | crate::vm::frame::flag::HAS_TBC;
+        let mask = self.e.k64(Rep::I64, mask);
+        let set = self.e.op2(Op::And, Rep::I64, flags, mask);
+        let zero = self.e.k64(Rep::I64, 0);
+        let none = self.e.cmp(Op::Cmp, Cc::Eq, set, zero);
+        let state = self.state();
+        let tag = ExitTag::Unsupported as u16;
+        self.e
+            .emit(Op::Guard, Rep::None, tag, none.0, state.0, u32::MAX);
+        let (end, count) = match b {
+            0 => match self.open_top.take() {
+                Some(t) => (t, self.e.count_to_top(base, a as u32)),
+                None => return self.deopt(ExitTag::Unsupported),
+            },
+            _ => (a + b - 1, self.e.k64(Rep::I64, b as u64 - 1)),
+        };
+        let nil = self.e.k64(Rep::Val, Value::nil().to_raw());
+        let first = if end > a {
+            self.reg(a)
+        } else if b == 0 {
+            // The first of those up to `top`, which may be none.
+            let x = self.reg(a);
+            let has = self.e.cmp(Op::Cmp, Cc::Gt, count, zero);
+            self.e.emit(Op::Select, Rep::Val, 0, has.0, x.0, nil.0)
+        } else {
+            nil
+        };
+        for r in a + 1..end {
+            let v = self.reg(r);
+            self.e.emit(Op::SlotStore, Rep::None, r as u16, v.0, 0, 0);
+        }
+        let at = self.slot_addr(a);
+        self.e.emit(Op::Ret, Rep::None, 0, first.0, count.0, at.0);
+    }
+
     fn deopt(&mut self, tag: ExitTag) {
         if tag == ExitTag::Unsupported {
             self.missing.push(self.cfg.code[self.pc as usize].op());
@@ -396,7 +539,7 @@ impl Builder<'_, '_> {
         {
             return;
         }
-        (self.bb, self.pc, self.state) = (bb, start, Val::NONE);
+        (self.bb, self.pc, self.state, self.open_top) = (bb, start, Val::NONE, None);
         if root {
             for r in self.live(start).iter() {
                 let v = self.e.emit(Op::SlotLoad, Rep::Val, r as u16, 0, 0, 0);
@@ -725,38 +868,22 @@ impl Builder<'_, '_> {
                     self.br(c, fall, jump)
                 }
             }
-            RETURN if b != 0 => {
-                // What a return would close is the interpreter's to close: a
-                // frame entered mid-way may have it.
-                let base = self.e.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
-                let field = crate::jit::ir::fields::Field::FrameFlags as u16;
-                let flags = self.e.emit(Op::Load, Rep::I64, field, base.0, u32::MAX, 0);
-                let mask = crate::vm::frame::flag::HAS_OPEN | crate::vm::frame::flag::HAS_TBC;
-                let mask = self.e.k64(Rep::I64, mask);
-                let set = self.e.op2(Op::And, Rep::I64, flags, mask);
-                let zero = self.e.k64(Rep::I64, 0);
-                let none = self.e.cmp(Op::Cmp, Cc::Eq, set, zero);
-                let state = self.state();
-                let tag = ExitTag::Unsupported as u16;
-                self.e
-                    .emit(Op::Guard, Rep::None, tag, none.0, state.0, u32::MAX);
-                for r in a..a + b - 1 {
-                    let v = self.reg(r);
-                    self.e.emit(Op::SlotStore, Rep::None, r as u16, v.0, 0, 0);
-                }
-                self.e
-                    .emit(Op::Ret, Rep::None, 0, a as u32, b as u32 - 1, 0);
-            }
+            RETURN => self.ret(i),
             RETURN0 => {
-                self.e.emit(Op::Ret, Rep::None, 0, 0, 0, 0);
+                let nil = self.e.k64(Rep::Val, Value::nil().to_raw());
+                let zero = self.e.k64(Rep::I64, 0);
+                let base = self.e.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
+                self.e.emit(Op::Ret, Rep::None, 0, nil.0, zero.0, base.0);
             }
             // Nothing to close: the compiler emits `RETURN` where there is.
+            // The one result travels in a register alone.
             RETURN1 => {
-                // Nothing where the slot holds it already.
                 let v = self.reg(a);
-                self.e.emit(Op::SlotStore, Rep::None, a as u16, v.0, 0, 0);
-                self.e.emit(Op::Ret, Rep::None, 0, a as u32, 1, 0);
+                let one = self.e.k64(Rep::I64, 1);
+                let at = self.slot_addr(a);
+                self.e.emit(Op::Ret, Rep::None, 0, v.0, one.0, at.0);
             }
+            CALL | CALL_R0 | CALL_R1 | CALLS | CALLS_R0 | CALLS_R1 => self.call(i),
             FORPREP => self.forprep(pc, i, fall.unwrap(), jump.unwrap()),
             // A loop's kind is its form's, unless its site or its `FORPREP`'s
             // saw the other since (a compiled float loop that met integers

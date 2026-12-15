@@ -4,8 +4,8 @@
 //! list, what it clobbers, how control leaves it.
 
 use crate::jit::backend::aarch64::asm;
-use crate::jit::backend::reg::RegClass;
-use crate::jit::backend::vcode::{Clobbers, Constraint, Flow, List, Row, Slot};
+use crate::jit::backend::reg::{PReg, RegClass};
+use crate::jit::backend::vcode::{Clobbers, Constraint, Flow, List, Pins, Row, Slot};
 use crate::jit::bug;
 
 /// A record's `sz`: an integer operation's width (`W`, `X`), or the bytes a
@@ -63,6 +63,53 @@ const WIDE: Slot = Slot::Wide;
 const START: Slot = Slot::Start;
 const LEN: Slot = Slot::Len;
 const NO: Slot = Slot::None;
+const RET0: Slot = pinned(0);
+const RET1: Slot = pinned(20);
+const RET2: Slot = pinned(21);
+
+const fn x(r: usize) -> PReg {
+    PReg::new(r, RegClass::Int)
+}
+
+/// An integer register used, pinned to `x{r}`.
+const fn pinned(r: usize) -> Slot {
+    Slot::Reg {
+        class: RegClass::Int,
+        def: false,
+        late: false,
+        constraint: Constraint::Fixed(x(r)),
+    }
+}
+
+/// A Lua call's results: the first, the count and the pointer to them, as
+/// a compiled callee's `Ret` and `abi::ret_to_native` leave them.
+const RESULTS: [PReg; 3] = [x(0), x(20), x(21)];
+/// `CallEntry`'s pinned list: the results, then the count.
+static ENTRY_PINS: Pins = Pins {
+    defs: &RESULTS,
+    uses: &[x(20)],
+};
+/// `CallLevel`'s (`abi::level_call`): the results, then the count and the
+/// header's address.
+static LEVEL_PINS: Pins = Pins {
+    defs: &RESULTS,
+    uses: &[x(20), x(21)],
+};
+
+macro_rules! list {
+    (None) => {
+        List::None
+    };
+    (CArgs) => {
+        List::CArgs
+    };
+    (AnyLoc) => {
+        List::AnyLoc
+    };
+    ($pins:ident) => {
+        List::Pinned(&$pins)
+    };
+}
 
 macro_rules! mops {
     ($($name:ident [$a:ident $b:ident $c:ident] $list:ident $clobbers:ident $flow:ident
@@ -74,7 +121,7 @@ macro_rules! mops {
         pub(crate) static ROWS: [Row; [$(MOp::$name),*].len()] = [$(Row {
             name: stringify!($name),
             slots: [$a, $b, $c],
-            list: List::$list,
+            list: list!($list),
             clobbers: Clobbers::$clobbers,
             flow: Flow::$flow,
             remat: $remat,
@@ -179,8 +226,18 @@ mops! {
     // The same through the helper's stub (`abi::cold_address`), which keeps
     // every register but the result's, defined whenever there is one.
     CallCold  [IMM START LEN]  CArgs None Fall false false;
-    // Return `imm >> 8` results from `R[imm & 0xff..]`.
-    Ret       [IMM NO NO]      None None Fall false true;
+    // A Lua call of the fast entry in the register, with the count, then
+    // the values that live across it in their stack slots; and the call of
+    // the header whose address is in x21 through a level (`abi::level_call`).
+    // A callee keeps no register for its caller.
+    CallEntry [U START LEN]    ENTRY_PINS Allocatable Fall false false;
+    CallLevel [START LEN NO]   LEVEL_PINS Allocatable Fall false false;
+    // `BASE` moved by the immediate, to a callee's frame and back.
+    AddBase   [IMM NO NO]      None None Fall false false;
+    SubBase   [IMM NO NO]      None None Fall false false;
+    // Frame close and return, with the first result, the count and the
+    // pointer to the results.
+    Ret       [RET0 RET1 RET2] None None Fall false true;
 }
 
 impl MOp {

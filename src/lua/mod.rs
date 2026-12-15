@@ -281,6 +281,13 @@ impl Lua {
         self.stress = None;
     }
 
+    /// `TCVM_GC_STRESS=n` from now on, for a test that needs collections
+    /// at every chance.
+    #[cfg(feature = "tcvm-dev")]
+    pub fn set_gc_stress(&mut self, n: usize) {
+        self.stress = (n > 0).then(|| (n, std::cell::Cell::new(0)));
+    }
+
     /// How many compiles failed on a verifier or backend error rather than
     /// refusing the code.
     #[cfg(feature = "tcvm-dev")]

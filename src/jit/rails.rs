@@ -14,13 +14,13 @@ const OPS_BOTH: &str = "\
     Trunc32 Cmp Select AddOvf SubOvf MulOvf NegOvf FAdd FSub FMul FDiv FNeg \
     FAbs FSqrt FFloor FCeil FCmp IToF LToF FToI FToL BoxI32 BoxF64 BoxPtr \
     UnboxF64 UnboxPtr Guard GuardNot Proved Deopt LazyExit FrameState \
-    Param Jump Br Ret CallHelper";
+    Param Jump Br Ret CallHelper Result";
 const OPS_HIGH: &str = "\
-    CheckType IsType BoxI64 UnboxI64 ToF64 DivFloor ModFloor LuaShl LuaShr \
+    Call CheckType IsType BoxI64 UnboxI64 ToF64 DivFloor ModFloor LuaShl LuaShr \
     FToIExact FToLExact LToI AbsOvf FIDiv FMod Barrier NewTable GcCheck Arith Unm Compare Truthy \
     GetIndex SetIndex GetField SetField Concat Len ForStart ForStep ForLimit ForSkip \
     ForMore ForNext";
-const OPS_LOW: &str = "";
+const OPS_LOW: &str = "CallEntry CallLevel";
 
 #[test]
 fn ir_ops_are_the_listed_ones() {
@@ -44,7 +44,7 @@ const HELPER_LIST: &str = "\
     Close BoxInt NewTable SetList VarargGet VarargTable TforNext TforIpairs TopArgs \
     VarargAll Mm IndexFn NewIndexFn Index GetStr SetStr NewIndex Type \
     GetMetatable SetMetatable RawGet RawSet RawLen ToString \
-    ToNumber StrSub StrByte TInsert TRemove";
+    ToNumber StrSub StrByte TInsert TRemove LandResults";
 
 #[test]
 fn helpers_are_the_listed_ones() {
@@ -66,7 +66,7 @@ mod aarch64 {
         OrrRR AndImm AndWide OrrImm OrrWide TstImm TstWide AddRR SubRR MulRR \
         AddImm SubImm AddsRR SubsRR AddsImm SubsImm CmpRR CmpImm CmnImm CmpSxtw \
         Fcmp LslRR LsrRR AsrRR LslImm LsrImm AsrImm Smull Scvtf Fcvtzs FmovToGpr FmovFromGpr FAdd FSub \
-        FMul FDiv B BCond BCondExit BExit Call CallCold Ret";
+        FMul FDiv B BCond BCondExit BExit Call CallCold CallEntry CallLevel AddBase SubBase Ret";
 
     #[test]
     fn machine_opcodes_are_the_listed_ones() {
@@ -82,12 +82,7 @@ mod aarch64 {
     const FRAME: [&str; 3] = ["SP", "FP", "LR"];
     /// The registers the encoder names at the base, by arm, each with the
     /// step that removes it. Nothing is added here.
-    const KNOWN: [(&str, &str); 3] = [
-        // Step 4: the first result, the count and the results pointer.
-        ("Ret", "Gpr("),
-        ("Ret", "INSN"),
-        ("Ret", "PC"),
-    ];
+    const KNOWN: [(&str, &str); 0] = [];
 
     fn is_register(w: &str) -> bool {
         let numbered = |p: char| {

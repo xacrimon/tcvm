@@ -49,9 +49,20 @@ pub(crate) struct FieldSite {
     pub(crate) cases: [Case; MAX_SHAPES],
 }
 
+/// A call (`Op::Call`): the header's slot, the bytecode's argument and
+/// result counts (0 for up to `top`), and its pc.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CallSite {
+    pub(crate) a: u8,
+    pub(crate) b: u8,
+    pub(crate) c: u8,
+    pub(crate) pc: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct Sites {
     pub(crate) fields: Vec<FieldSite>,
+    pub(crate) calls: Vec<CallSite>,
     /// The shapes the emitted code names, which the region keeps alive.
     pub(crate) kept: Vec<u64>,
 }
@@ -59,6 +70,7 @@ pub(crate) struct Sites {
 impl Sites {
     pub(crate) fn clear(&mut self) {
         self.fields.clear();
+        self.calls.clear();
         self.kept.clear();
     }
 
@@ -66,6 +78,13 @@ impl Sites {
     pub(crate) fn field(&mut self, site: FieldSite) -> Option<u16> {
         let at = u16::try_from(self.fields.len()).ok()?;
         self.fields.push(site);
+        Some(at)
+    }
+
+    /// The index a `Call` names `site` by; none past what `aux` holds.
+    pub(crate) fn call(&mut self, site: CallSite) -> Option<u16> {
+        let at = u16::try_from(self.calls.len()).ok()?;
+        self.calls.push(site);
         Some(at)
     }
 

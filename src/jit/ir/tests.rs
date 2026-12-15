@@ -128,9 +128,18 @@ impl T {
         self.e().jump(to)
     }
 
+    /// Return nothing.
+    fn ret(&self) {
+        let mut e = self.e();
+        let nil = e.k64(Rep::Val, crate::env::value::NIL);
+        let zero = e.k64(Rep::I64, 0);
+        let base = e.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
+        e.emit(Op::Ret, Rep::None, 0, nil.0, zero.0, base.0);
+    }
+
     /// End the graph and verify it.
     fn done(&self) -> String {
-        self.emit(Op::Ret, Rep::None, 0, Val(0), Val(0), Val(0));
+        self.ret();
         let e = self.e();
         if let Err(why) = verify(&e.g, e.lowered) {
             panic!("{why}\n{}", e.g.print());
@@ -467,7 +476,10 @@ b2: <- b1 l0
 b3: <- b1
   v14: i32 = param v5
   v15: val = boxi32 v14
-  v16 = ret 0 0
+  v16: val = k64 0xfffffffe00000000
+  v17: i64 = k64 0x0
+  v18: ptr = base
+  v19 = ret v16 v17 v18
 "
     );
 }
@@ -584,7 +596,7 @@ fn verifier_rejects() {
     // An unbox that nothing justifies.
     let t = start(false);
     t.op1(Op::UnboxPtr, Rep::Ptr, t.slot(0));
-    t.emit(Op::Ret, Rep::None, 0, Val(0), Val(0), Val(0));
+    t.ret();
     let e = t.e();
     assert!(verify(&e.g, false).unwrap_err().contains("unchecked unbox"));
     drop(e);
@@ -605,7 +617,7 @@ fn verifier_rejects() {
         }
         t.jump(join);
         t.block(join);
-        t.emit(Op::Ret, Rep::None, 0, Val(0), Val(0), Val(0));
+        t.ret();
         let e = t.e();
         assert!(
             verify(&e.g, false)
@@ -829,6 +841,10 @@ fn table_columns() {
             "Jump",
             "Br",
             "CallHelper",
+            "Call",
+            "CallEntry",
+            "CallLevel",
+            "Result",
             "Arith",
             "Unm",
             "Compare",

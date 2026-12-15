@@ -19,6 +19,9 @@ pub(crate) enum SRep {
     I64,
     F64,
     B1,
+    /// A heap object's raw pointer, in a site map only: its entry's `reg`
+    /// is the value tag that boxes it again, which tracing it needs.
+    Obj,
 }
 
 /// Where a snapshot entry's value is.
@@ -164,7 +167,8 @@ impl<'a> SnapView<'a> {
             1 => SRep::I32,
             2 => SRep::I64,
             3 => SRep::F64,
-            _ => SRep::B1,
+            4 => SRep::B1,
+            _ => SRep::Obj,
         };
         let loc = match w >> 11 & 7 {
             0 => Loc::Reg(index as u8),
@@ -331,9 +335,6 @@ pub(crate) struct Site {
     /// The return address is a level's (`jit_level`): `BASE` there is this
     /// frame's. Otherwise it is a fast callee's, and `BASE` the callee's.
     pub(crate) level: bool,
-    /// The code offset of the call's slow path, where a fast callee whose
-    /// entry checks failed goes (`abi::call_miss`).
-    pub(crate) miss: u32,
 }
 
 impl<'gc> Region<'gc> {

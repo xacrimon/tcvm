@@ -78,6 +78,7 @@ impl Graph {
             Aux::Array => {}
             Aux::Site => _ = write!(o, ".s{}", i.aux),
             Aux::Loop => o.push_str(if i.aux == 0 { ".int" } else { ".float" }),
+            Aux::Nth => _ = write!(o, ".{}", i.aux),
             Aux::SetArm => {
                 o.push('.');
                 TypeSet::from_bits_retain(i.aux & TypeSet::ANY.bits()).print(o);
@@ -191,6 +192,10 @@ impl Graph {
             | Op::Br
             | Op::Ret
             | Op::CallHelper
+            | Op::Call
+            | Op::CallEntry
+            | Op::CallLevel
+            | Op::Result
             | Op::CheckType
             | Op::IsType
             | Op::BoxI64

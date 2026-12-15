@@ -10,6 +10,7 @@
 pub(crate) mod access;
 pub(crate) mod analyse;
 pub(crate) mod arith;
+mod call;
 pub(crate) mod compare;
 pub(crate) mod copy;
 pub(crate) mod emit;
@@ -410,6 +411,7 @@ impl Graph {
             ops::Aux::Field => (i.aux as usize) < fields::FIELDS.len(),
             ops::Aux::Helper => (i.aux as usize) < ops::HELPERS.len(),
             ops::Aux::Exit | ops::Aux::Array | ops::Aux::Loop => i.aux < 2,
+            ops::Aux::Nth => matches!(i.aux, 1 | 2),
             // A tag's, a slot's and a kind's own types check theirs.
             ops::Aux::No | ops::Aux::SetTag | ops::Aux::Tag | ops::Aux::Slot | ops::Aux::Kind => {
                 true

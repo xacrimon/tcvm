@@ -266,6 +266,8 @@ pub(crate) fn compile<'gc>(
     let high = &mut scratch.high;
     high.reset(false);
     high.rt = crate::jit::layout::rt_word(ctx) as u64;
+    high.code = closure.code as u64;
+    high.slots = closure.proto.max_stack_size as u32;
     let pool = &mut scratch.pool;
     pool.words.clear();
     high.metrics = crate::jit::layout::rt_read(ctx, crate::jit::layout::METRICS) as u64;
@@ -289,6 +291,8 @@ pub(crate) fn compile<'gc>(
     analysis.types(&high.g);
     low.reset(true);
     low.rt = high.rt;
+    low.code = high.code;
+    low.slots = high.slots;
     low.metrics = high.metrics;
     // The site records go with the emitter that runs.
     low.sites = std::mem::take(&mut high.sites);
@@ -346,10 +350,18 @@ pub(crate) fn compile<'gc>(
             if let Err(e) = crate::jit::backend::ra::check_operands(&sel.vcode, &abi, out) {
                 crate::jit::bug!("regalloc checker: {e}");
             }
+            check_base_moves(&sel.vcode, out);
         }
     }
     mark!(3);
-    let mut em = target::emit::emit(sel, out, crate::jit::layout::rt_word(ctx) as u64)?;
+    // A function region of fixed arity takes Lua calls (its fast entry).
+    let fast = (cfg.code[pc as usize].op() == crate::instruction::Op::FUNC
+        && !closure.proto.is_vararg)
+        .then(|| target::emit::Fast {
+            window: closure.proto.max_stack_size as u32,
+            params: closure.proto.num_params as u32,
+        });
+    let mut em = target::emit::emit(sel, out, crate::jit::layout::rt_word(ctx) as u64, fast)?;
     let alloc = ctx.jit().code_alloc();
     let mut block = alloc.reserve(em.asm.max_len())?;
     let start = block.rx();
@@ -422,6 +434,22 @@ pub(crate) fn compile<'gc>(
             NO_BLAME,
         ));
     }
+    // The calls' sites, by return address.
+    let mut sites: Vec<crate::jit::region::Site> = (em.sites.iter())
+        .map(|c| {
+            let snap = snaps.len() as u32;
+            let pc_kind = crate::jit::ir::ops::ExitKind::Before;
+            encode_snap(&mut snaps, pc_kind, c.pc, &[], &c.entries);
+            crate::jit::region::Site {
+                key: c.key,
+                snap,
+                hdr: c.hdr as u16,
+                pc_after: closure.code.wrapping_add(c.pc as usize + 1) as u64,
+                level: c.level,
+            }
+        })
+        .collect();
+    sites.sort_unstable_by_key(|s| s.key);
     let mut nest = Vec::new();
     if cfg.code[pc as usize].op() != crate::instruction::Op::FUNC {
         let mut l = cfg.loop_of[cfg.block_of[pc as usize] as usize];
@@ -436,7 +464,9 @@ pub(crate) fn compile<'gc>(
             code: block,
             _alloc: alloc,
             entry,
-            fast_entry: std::ptr::null(),
+            fast_entry: em
+                .fast_entry
+                .map_or(std::ptr::null(), |o| start.wrapping_add(o as usize)),
             // SAFETY: the words of values the builder read from live objects.
             pool: (pool.words.iter())
                 .map(|&w| unsafe { Value::from_raw(w) })
@@ -460,7 +490,7 @@ pub(crate) fn compile<'gc>(
             frame_size: em.frame_size,
             retired: std::cell::Cell::new(false),
             exit_hot: std::cell::Cell::new(crate::jit::state::EXIT_HOT),
-            sites: Box::new([]),
+            sites: sites.into_boxed_slice(),
             lazy: Box::new([]),
             landings: Box::new([]),
             invalidated: std::cell::Cell::new(false),
@@ -472,6 +502,36 @@ pub(crate) fn compile<'gc>(
     );
     Ok(region)
 }
+
+/// Between a call's `AddBase` and `SubBase`, `BASE` is the callee's: no
+/// pinned `Base` is made again there (`TCVM_JIT_CHECK`).
+#[cfg(all(feature = "tcvm-dev", target_arch = "aarch64"))]
+fn check_base_moves(v: &crate::jit::backend::vcode::VCode, out: &crate::jit::backend::ra::Output) {
+    use crate::jit::backend::aarch64::inst::MOp;
+    use crate::jit::backend::ra::{Edit, InstOrEdit};
+    use crate::jit::backend::vcode::{Pin, Remat};
+    for b in 0..v.num_blocks() {
+        let mut inside = false;
+        for ie in out.block_insts_and_edits(v, crate::jit::backend::reg::Block::new(b)) {
+            match ie {
+                InstOrEdit::Inst(i) => match MOp::of(v.insts[i.index()].op) {
+                    MOp::AddBase => inside = true,
+                    MOp::SubBase => inside = false,
+                    _ => {}
+                },
+                InstOrEdit::Edit(Edit::Remat { vreg, .. })
+                    if inside && v.remat[vreg.vreg()] == Remat::Pinned(Pin::Base) =>
+                {
+                    crate::jit::bug!("the caller's base made again inside a call");
+                }
+                InstOrEdit::Edit(_) => {}
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "tcvm-dev", not(target_arch = "aarch64")))]
+fn check_base_moves(_: &crate::jit::backend::vcode::VCode, _: &crate::jit::backend::ra::Output) {}
 
 pub(crate) fn chunk_name(closure: LuaFn<'_>) -> String {
     format!(

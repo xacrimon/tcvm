@@ -326,6 +326,11 @@ impl<'gc> ThreadState<'gc> {
                     let p = crate::jit::spill_addr(fp, i as usize) as *const Value<'gc>;
                     cc.trace(unsafe { &*p });
                 }
+                (Loc::Spill(i), SRep::Obj) => {
+                    let p = crate::jit::spill_addr(fp, i as usize) as *const u64;
+                    let v = unsafe { Value::from_raw(crate::env::value::boxed(e.reg as u64, *p)) };
+                    cc.trace(&v);
+                }
                 (Loc::Slot(r), _) => homes.insert(r as usize),
                 _ => {}
             }

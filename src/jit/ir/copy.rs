@@ -227,6 +227,27 @@ impl Copy {
                         }
                         e.call_with(super::ops::Helper::of(i.aux), &self.scratch)
                     }
+                    // Its operands boxed, as the call passes them.
+                    Op::Call => {
+                        self.scratch.clear();
+                        for &x in g.run(i.a, i.b) {
+                            let v = self.map[x as usize];
+                            let v = Copy::convert(e, v, Rep::Val, TypeSet::ANY, Val::NONE);
+                            self.scratch.push(v);
+                        }
+                        let at = e.g.extra.len() as u32;
+                        e.g.extra.extend(self.scratch.iter().map(|v| v.0));
+                        let n = self.scratch.len() as u32;
+                        e.lower(Op::Call, Rep::Val, i.aux, at, n, self.map[i.c as usize].0)
+                    }
+                    // Of a call's rewrite, what it gave (`Emitter::results`).
+                    Op::Result if g.op(Val(i.a)) == Op::Call => {
+                        let first = self.map[i.a as usize];
+                        let r = e.results.iter().find(|r| r[0] == first);
+                        r.unwrap_or_else(|| bug!("a call's result without its call"))
+                            [i.aux as usize]
+                    }
+                    Op::Result => self.inst(g, e, i),
                     // An integer held as `I64` goes to its op as it is:
                     // boxed, it would be tested and unboxed again.
                     Op::Arith | Op::Unm | Op::Compare => {

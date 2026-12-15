@@ -308,6 +308,9 @@ bitflags::bitflags! {
         /// One bytecode meaning on boxed values, which may run a metamethod:
         /// kept until its operands' facts are final, never numbered.
         const GENERIC = 64;
+        /// A call: it writes every heap but the frame slots its frame state
+        /// (`c`) names as homes, which the collector keeps (section 5.4).
+        const HOMES = 512;
     }
 }
 
@@ -415,6 +418,8 @@ pub(crate) enum Aux {
     Site,
     /// A numeric loop's speculated kind, a `Spec`.
     Loop,
+    /// Which of a call's results.
+    Nth,
 }
 
 /// The bit of a `Proved`'s `aux` that says it stands in its branch's false
@@ -652,15 +657,28 @@ ops! {
     FrameState  Both Exit   (Entries Len OptFs) None     Rep    No        [] [] [];
 
     // Control. A parameter's inputs are in its block's predecessor order.
-    // `Ret` returns `b` results from `R[a..]`, stored already.
+    // `Ret` returns the first result, the count and the pointer to the
+    // results (the first is read from `a` alone), the others stored.
     Param       Both No     (Vals Len No)     Some     Rep    No        [] [] [PINNED];
     Jump        Both No     (Blk No No)       None     Rep    No        [] [] [TERMINATOR];
     Br          Both No     (B1 Blk Blk)      None     Rep    No        [] [] [TERMINATOR];
-    Ret         Both No     (Imm Imm No)      None     Rep    No        [SLOT] [] [TERMINATOR PLAIN];
+    Ret         Both No     (Val I64 W64)     None     Rep    No        [SLOT] [] [TERMINATOR PLAIN];
 
     // A C call of the helper in `aux` (`HELPERS`): its context values, its
     // immediate where it has one, then its operands (`Emitter::call`).
     CallHelper  Both Helper (Vals Len No)     Helper   Helper No        [] [] [CALLS];
+    // A Lua call (`aux` its record, `Sites::calls`): `a..` the callee, then
+    // the arguments in registers; `c` the state before it, its homes the
+    // registers below the header that outlive it. The first result, or nil.
+    Call        H    Site   (Vals Len Fs)     Val      Rep    No        [ALL] [ALL] [CALLS GENERIC HOMES];
+    // The call of fast entry `a` with `b` arguments, and the call through a
+    // level of the header written at address `b`, `a` arguments: the header
+    // at slot `aux`. The first result.
+    CallEntry   L    Slot   (Ptr I64 Fs)      Val      Rep    No        [ALL] [ALL] [CALLS HOMES];
+    CallLevel   L    Slot   (I64 W64 Fs)      Val      Rep    No        [ALL] [ALL] [CALLS HOMES];
+    // Of call `a`: its result count (`aux` 1, `I64`) or the pointer to its
+    // results (2, `Ptr`), past which the second and later are.
+    Result      Both Nth    (Val No No)       Some     Rep    No        [] [] [PINNED];
 
     // Unit ops: optimized as wholes, lowered by copy 1.
     CheckType   H    SetTag (Val Fs No)       Unboxed  AuxSet No        [] [] [EXITS PLAIN];
@@ -876,6 +894,9 @@ helpers! {
     StrByte      NONE   0 (Ptr I32)     Val  ANY [] [] [];
     TInsert      RT     0 (Val Val)     Val  ANY [TABLE] [TABLE] [ALLOCS];
     TRemove      RT     0 (Val)         Val  ANY [TABLE] [TABLE] [ALLOCS];
+    // A call's results, all wanted (its first, count and pointer), stored
+    // from register `imm` on, the thread's `top` past them.
+    LandResults  STACK  1 (Val I64 Ptr) None ANY [] [SLOT FRAME] [];
 }
 
 impl HelperInfo {

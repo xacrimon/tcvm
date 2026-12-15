@@ -77,6 +77,7 @@ pub(crate) fn address(h: Helper) -> usize {
         Helper::StrByte => jit_strbyte as _,
         Helper::TInsert => jit_tinsert as _,
         Helper::TRemove => jit_tremove as _,
+        Helper::LandResults => jit_land_results as _,
     };
     p as usize
 }
@@ -464,6 +465,31 @@ pub(crate) extern "C" fn jit_vararg_all(
     // base, so the ranges don't overlap.
     unsafe { land_results(target, base.sub(frame::HDR + nv), nv, nv) };
     0
+}
+
+/// A call's `n` results, all wanted, from `R[a]` on, and `top` past them:
+/// the first is `first` (the word at `values` may be stale: a compiled
+/// callee returns its first in a register alone), the rest at `values`.
+pub(crate) extern "C" fn jit_land_results(
+    thread: *mut ThreadState<'static>,
+    base: *mut Value<'static>,
+    a: u64,
+    first: u64,
+    n: u64,
+    values: *const Value<'static>,
+) {
+    let ts = unsafe { &mut *thread };
+    let n = n as usize;
+    let target = unsafe { base.add(a as usize) };
+    if n > 0 {
+        // The results lie at or above their landing: a forward copy that
+        // starts past the first word reads each before it is overwritten.
+        unsafe {
+            land_results(target.add(1), values.add(1), n - 1, n - 1);
+            target.write(Value::from_raw(first));
+        }
+    }
+    ts.top = ts.slot_index(unsafe { target.add(n) });
 }
 
 /// `VARARGGET` of `key`.

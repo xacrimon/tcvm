@@ -8,7 +8,7 @@
 use crate::env::value::{PAYLOAD_MASK, SMALL_INT, Value};
 use crate::jit::backend::aarch64::asm::{Cond, logical_imm};
 use crate::jit::backend::aarch64::inst::{MOp, ROWS, Sz};
-use crate::jit::backend::emit::{Exit, Selected, Src};
+use crate::jit::backend::emit::{Call, Exit, Selected, Src};
 use crate::jit::backend::reg::{Block as RBlock, RegClass, VReg};
 use crate::jit::backend::vcode::{MInst, Pin, Remat, Slot};
 use crate::jit::bug;
@@ -20,6 +20,21 @@ use crate::jit::ir::{Block, BlockFlags, Graph, HOME, Pool, Val};
 use crate::jit::region::SRep;
 
 const NONE: u32 = u32::MAX;
+
+/// The tag that boxes a pointer of type set `set`: one heap kind's.
+fn obj_tag(set: crate::jit::ir::types::TypeSet) -> Option<u8> {
+    use crate::env::value as tags;
+    use crate::jit::ir::types::TypeSet as T;
+    Some(match set {
+        T::STR => tags::TAG_STRING,
+        T::TAB => tags::TAG_TABLE,
+        T::FUN => tags::TAG_FUN,
+        T::THR => tags::TAG_THREAD,
+        T::UDATA => tags::TAG_USERDATA,
+        T::BIGINT => tags::TAG_BOXED_INT,
+        _ => return None,
+    } as u8)
+}
 
 fn int_cond(cc: Cc) -> Cond {
     match cc {
@@ -59,6 +74,7 @@ fn sz(rep: Rep) -> Sz {
 /// The bytes a load or store of field `aux` moves.
 fn width(aux: u16) -> Sz {
     match Field::info(aux).width {
+        1 => Sz::B,
         4 => Sz::W,
         8 => Sz::X,
         w => bug!("no load or store of {w} bytes"),
@@ -93,6 +109,9 @@ impl Select {
         out.vcode.clear();
         out.exits.clear();
         out.entries.clear();
+        out.calls.clear();
+        out.homes.clear();
+        out.site_reps.clear();
         self.vreg.clear();
         self.vreg.resize(g.insts.len(), NONE);
         self.insts.clear();
@@ -107,6 +126,10 @@ impl Select {
                 Op::CallHelper if Helper::of(i.aux).info().writes.contains(Heaps::SLOT) => {
                     self.stored.fill(true)
                 }
+                // A callee writes the slots from its header up, and the
+                // collector clears those below that its site does not keep:
+                // no value is made again from its slot.
+                Op::CallEntry | Op::CallLevel => self.stored.fill(true),
                 _ => {}
             }
         }
@@ -593,7 +616,13 @@ impl Sel<'_> {
                 self.pass(pos, 0, here, Block(i.b));
                 self.pass(pos, 1, here, Block(i.c));
             }
-            Ret => self.imm_op(MOp::Ret, Sz::X, i.a | i.b << 8, &[]),
+            Ret => {
+                let (first, n, at) = (self.reg(a), self.reg(b), self.reg(Val(i.c)));
+                self.op(MOp::Ret, Sz::X, &[first, n, at]);
+            }
+            // Defined by its call.
+            Result => {}
+            CallEntry | CallLevel => self.call(v),
             CallHelper => {
                 // The list: the result if anything reads it, then the
                 // operands, which the row fixes to the argument registers.
@@ -660,7 +689,283 @@ impl Sel<'_> {
     }
 
     /// The machine blocks, forward, from what was selected backward.
+    /// A Lua call: its three results pinned, then the count (and for a
+    /// level's call the header's address); the site values join its list
+    /// once liveness is known (`site_values`). `BASE` is the callee's
+    /// around a fast entry's call.
+    fn call(&mut self, v: Val) {
+        let i = *self.g.inst(v);
+        let level = i.op == Op::CallLevel;
+        let first = self.fresh(v);
+        let mut results = [first; 3];
+        let mut r = v.0 + 1;
+        while let Some(x) = self.g.insts.get(r as usize)
+            && x.op == Op::Result
+            && x.a == v.0
+        {
+            results[x.aux as usize] = self.fresh(Val(r));
+            r += 1;
+        }
+        // A result nothing reads still lands in its register.
+        for d in results.iter_mut().skip(1) {
+            if *d == first {
+                *d = self.out.vcode.new_vreg(RegClass::Int);
+            }
+        }
+        let start = self.out.vcode.pool.len() as u32;
+        self.out
+            .vcode
+            .pool
+            .extend(results.iter().map(|d| d.vreg() as u32));
+        let (count, other) = if level { (i.a, i.b) } else { (i.b, i.a) };
+        let count = self.reg(Val(count));
+        self.out.vcode.pool.push(count.vreg() as u32);
+        if level {
+            let hdr = self.reg(Val(other));
+            self.out.vcode.pool.push(hdr.vreg() as u32);
+        }
+        let len = self.out.vcode.pool.len() as u32 - start;
+        let off = 8 * (i.aux as u32 + crate::vm::frame::HDR as u32);
+        if level {
+            self.push(MOp::CallLevel, Sz::X, Cond::Eq, &[], &[start, len]);
+        } else {
+            self.imm_op(MOp::SubBase, Sz::X, off, &[]);
+            let entry = self.reg(Val(other));
+            self.push(MOp::CallEntry, Sz::X, Cond::Eq, &[entry], &[start, len]);
+        }
+        self.s.insts.last_mut().unwrap().n = 3;
+        let inst = self.s.insts.len() as u32 - 1;
+        if !level {
+            self.imm_op(MOp::AddBase, Sz::X, off, &[]);
+        }
+        let (pc, entries) = self.g.entries(Val(i.c));
+        let at = self.out.homes.len() as u32;
+        for &[r, _] in entries {
+            if r & HOME != 0 {
+                self.out.homes.push((r & !HOME) as u8);
+            }
+        }
+        self.out.calls.push(Call {
+            inst,
+            own: len,
+            hdr: i.aux as u8,
+            pc,
+            level,
+            homes: (at, self.out.homes.len() as u32),
+            reps: (0, 0),
+        });
+    }
+
+    /// What lives across each call, from a backward liveness over the
+    /// selected code: every virtual register live past it but its results
+    /// and those the allocator makes again, and the object a derived
+    /// pointer among them points into. They join its list, each with the
+    /// representation its site map gives it.
+    fn site_values(&mut self) {
+        if self.out.calls.is_empty() {
+            return;
+        }
+        let g = self.g;
+        let n = self.out.layout.order.len();
+        let mut params: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut succs: Vec<Vec<(usize, Vec<usize>)>> = Vec::with_capacity(n);
+        for pos in 0..n {
+            let b = self.out.layout.order[pos];
+            let d = g.block(b);
+            let mut ps = Vec::new();
+            for p in d.start..d.end {
+                if g.insts[p as usize].op != Op::Param || d.npreds == 1 {
+                    break;
+                }
+                ps.push(self.reg(Val(p)).vreg());
+            }
+            params.push(ps);
+            let (to, ns) = g.succs(g.term(b));
+            let (_, _, args, nargs) = self.s.blocks[pos];
+            let mut at = args as usize;
+            let mut out = Vec::new();
+            for k in 0..ns {
+                let m = nargs[k] as usize;
+                let passed = self.s.args[at..at + m].iter().map(|r| r.vreg()).collect();
+                at += m;
+                out.push((self.out.layout.pos[to[k].idx()] as usize, passed));
+            }
+            succs.push(out);
+        }
+        // Past the parameters' registers, the last made before the calls' lists.
+        let nv = self.out.vcode.num_vregs();
+        let words = nv.div_ceil(64);
+        // Each value's register, and the value of each register.
+        let mut of_vreg = vec![NONE; nv];
+        for (v, &r) in self.s.vreg.iter().enumerate() {
+            if r != NONE && of_vreg[r as usize] == NONE {
+                of_vreg[r as usize] = v as u32;
+            }
+        }
+        let set = |bits: &mut [u64], r: usize| bits[r / 64] |= 1 << (r % 64);
+        let clear = |bits: &mut [u64], r: usize| bits[r / 64] &= !(1 << (r % 64));
+        let mut live_in = vec![vec![0u64; words]; n];
+        let mut live = vec![0u64; words];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for pos in (0..n).rev() {
+                live.fill(0);
+                for (to, passed) in &succs[pos] {
+                    for (w, x) in live.iter_mut().zip(&live_in[*to]) {
+                        *w |= x;
+                    }
+                    for &p in &params[*to] {
+                        clear(&mut live, p);
+                    }
+                    for &a in passed {
+                        set(&mut live, a);
+                    }
+                }
+                let (at, end, _, _) = self.s.blocks[pos];
+                for k in at..end {
+                    let m = self.s.insts[k as usize];
+                    let mut uses = Vec::new();
+                    self.out.vcode.each_operand(&m, |r, def| {
+                        if def {
+                            clear(&mut live, r);
+                        } else {
+                            uses.push(r);
+                        }
+                    });
+                    for r in uses {
+                        set(&mut live, r);
+                    }
+                }
+                if live != live_in[pos] {
+                    live_in[pos].clone_from(&live);
+                    changed = true;
+                }
+            }
+        }
+        // Each call's site values, from what is live past it.
+        let calls_at: Vec<(u32, usize)> = (self.out.calls.iter().enumerate())
+            .map(|(c, x)| (x.inst, c))
+            .collect();
+        for pos in 0..n {
+            let (at, end, _, _) = self.s.blocks[pos];
+            if !calls_at.iter().any(|&(k, _)| (at..end).contains(&k)) {
+                continue;
+            }
+            live.fill(0);
+            for (to, passed) in &succs[pos] {
+                for (w, x) in live.iter_mut().zip(&live_in[*to]) {
+                    *w |= x;
+                }
+                for &p in &params[*to] {
+                    clear(&mut live, p);
+                }
+                for &a in passed {
+                    set(&mut live, a);
+                }
+            }
+            for k in at..end {
+                let m = self.s.insts[k as usize];
+                if let Some(&(_, c)) = calls_at.iter().find(|&&(x, _)| x == k) {
+                    let mut across: Vec<usize> = Vec::new();
+                    let mut defs = Vec::new();
+                    self.out.vcode.each_operand(&m, |r, def| {
+                        if def {
+                            defs.push(r);
+                        }
+                    });
+                    for r in 0..nv {
+                        if live[r / 64] & 1 << (r % 64) != 0
+                            && !defs.contains(&r)
+                            && matches!(self.out.vcode.remat[r], Remat::None)
+                        {
+                            across.push(r);
+                        }
+                    }
+                    self.add_sites(c, k, &mut across, &of_vreg);
+                }
+                let m = self.s.insts[k as usize];
+                let mut uses = Vec::new();
+                self.out.vcode.each_operand(&m, |r, def| {
+                    if def {
+                        clear(&mut live, r);
+                    } else {
+                        uses.push(r);
+                    }
+                });
+                for r in uses {
+                    set(&mut live, r);
+                }
+            }
+        }
+    }
+
+    /// Call `c`'s (instruction `k`) site values `across`, with the object
+    /// each derived pointer among them points into, appended to its list.
+    fn add_sites(&mut self, c: usize, k: u32, across: &mut Vec<usize>, of_vreg: &[u32]) {
+        let g = self.g;
+        let rep_of = |r: usize| g.rep(Val(of_vreg[r]));
+        // A derived pointer's object, where it is a pointer the allocator
+        // does not make again (`Base` and `Thread` are no objects).
+        let mut j = 0;
+        while j < across.len() {
+            let v = Val(of_vreg[across[j]]);
+            let i = g.inst(v);
+            if matches!(i.op, Op::Add | Op::Sub) && i.rep != Rep::Ptr {
+                for x in [Val(i.a), Val(i.b)] {
+                    let x = self.root(x);
+                    if g.rep(x) == Rep::Ptr && !matches!(g.op(x), Op::Base | Op::Thread) {
+                        let r = self.reg(x).vreg();
+                        if !across.contains(&r) && matches!(self.out.vcode.remat[r], Remat::None) {
+                            across.push(r);
+                        }
+                    }
+                }
+            }
+            j += 1;
+        }
+        let at = self.out.site_reps.len() as u32;
+        for &r in across.iter() {
+            let rep = match rep_of(r) {
+                Rep::Val => (SRep::Val, 0),
+                Rep::I32 => (SRep::I32, 0),
+                Rep::I64 => (SRep::I64, 0),
+                Rep::F64 => (SRep::F64, 0),
+                Rep::B1 => (SRep::B1, 0),
+                Rep::Ptr | Rep::None => {
+                    let set = g.facts[of_vreg[r] as usize].set;
+                    match obj_tag(set) {
+                        Some(tag) => (SRep::Obj, tag),
+                        None => {
+                            self.s.bail = Some(Bail::Unsupported(
+                                "a raw pointer of mixed kind across a call",
+                            ));
+                            (SRep::I64, 0)
+                        }
+                    }
+                }
+            };
+            self.out.site_reps.push(rep);
+        }
+        self.out.calls[c].reps = (at, self.out.site_reps.len() as u32);
+        // The list again at the pool's end, the site values after it.
+        let m = &mut self.s.insts[k as usize];
+        let row = &ROWS[m.op as usize];
+        let (s, l) = (
+            row.slot_of(Slot::Start).unwrap(),
+            row.slot_of(Slot::Len).unwrap(),
+        );
+        let (start, len) = (m.ops[s] as usize, m.ops[l] as usize);
+        let pool = &mut self.out.vcode.pool;
+        let new = pool.len();
+        pool.extend_from_within(start..start + len);
+        pool.extend(across.iter().map(|&r| r as u32));
+        m.ops[s] = new as u32;
+        m.ops[l] = (pool.len() - new) as u32;
+    }
+
     fn finish(&mut self) {
+        self.site_values();
         let g = self.g;
         let n = self.out.layout.order.len();
         let pos_of =
@@ -685,6 +990,9 @@ impl Sel<'_> {
                 let at = self.out.vcode.push(i);
                 if matches!(MOp::of(i.op), MOp::BCondExit | MOp::BExit) {
                     self.out.exits[i.ops[0] as usize].inst = at.index() as u32;
+                }
+                if let Some(c) = self.out.calls.iter_mut().find(|c| c.inst == k) {
+                    c.inst = u32::MAX - at.index() as u32;
                 }
             }
             params.clear();
@@ -714,6 +1022,9 @@ impl Sel<'_> {
                 &nargs[..ns],
                 false,
             );
+        }
+        for c in &mut self.out.calls {
+            c.inst = u32::MAX - c.inst;
         }
         self.out.vcode.loop_of.clone_from(&self.out.layout.loop_of);
         (self.out.vcode.loop_parent).clone_from(&self.out.layout.loop_parent);

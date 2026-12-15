@@ -52,6 +52,16 @@ pub(crate) const FUNCTION_BITS: u64 = QNAN_NEG | TAG_FUNCTION << TAG_SHIFT;
 pub(crate) const TAG_THREAD: u64 = 6;
 const TAG_IMMEDIATE: u64 = 7;
 
+/// The value word of a heap object's pointer `ptr` under tag `tag`.
+#[cfg(jit)]
+pub(crate) const fn boxed(tag: u64, ptr: u64) -> u64 {
+    QNAN_NEG | tag << TAG_SHIFT | ptr
+}
+
+/// The tag of a heap type's values (`TAG_*`).
+#[cfg(jit)]
+pub(crate) const TAG_FUN: u64 = TAG_FUNCTION;
+
 /// A small integer's upper word: all ones.
 pub(crate) const SMALL_INT: u64 = 0xFFFF_FFFF_0000_0000;
 pub(crate) const NIL: u64 = 0xFFFF_FFFE_0000_0000;

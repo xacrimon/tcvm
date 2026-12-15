@@ -34,7 +34,8 @@ fn aux_key(i: &Inst) -> u16 {
         | Aux::Helper
         | Aux::Array
         | Aux::Site
-        | Aux::Loop => i.aux,
+        | Aux::Loop
+        | Aux::Nth => i.aux,
     }
 }
 
@@ -126,6 +127,14 @@ pub(crate) struct Emitter {
     /// the arena's metrics, where the collector's counters are.
     pub(crate) rt: u64,
     pub(crate) metrics: u64,
+    /// The compiled function's code, which a call's header names its
+    /// return pc in, and its frame's slot count, which a call's effects
+    /// walk.
+    pub(crate) code: u64,
+    pub(crate) slots: u32,
+    /// A call's results its rewrite gives: the first, the count and the
+    /// pointer (`Op::Result` of the `Call` in a copy).
+    pub(crate) results: Vec<[Val; 3]>,
     scratch: Vec<Snap>,
     /// A call's operand list while `call` builds it.
     list: Vec<Val>,
@@ -154,6 +163,7 @@ impl Emitter {
         self.cur = Block::NONE;
         self.lowered = lowered;
         self.bail = None;
+        self.results.clear();
     }
 
     pub(crate) fn bail(&mut self, why: Bail) {
@@ -523,6 +533,7 @@ impl Emitter {
             Op::Arith | Op::Unm => self.arith_rewrite(&i),
             Op::Compare => self.compare_rewrite(&i),
             Op::Barrier => self.barrier_rewrite(&i),
+            Op::Call => self.call_rewrite(&i),
             Op::BoxI64 => self.box_rewrite(&i),
             Op::UnboxI64 => self.unbox_rewrite(&i),
             Op::ToF64 => self.float_rewrite(&i),
@@ -612,7 +623,10 @@ impl Emitter {
             | Op::Jump
             | Op::Br
             | Op::Ret
-            | Op::CallHelper => self.append(i),
+            | Op::CallHelper
+            | Op::CallEntry
+            | Op::CallLevel
+            | Op::Result => self.append(i),
         }
     }
 
@@ -642,6 +656,30 @@ impl Emitter {
                     self.table.set(Key::heap(key), self.version);
                 }
                 (heap, None) => self.kill(heap),
+            }
+        } else if info.flags.contains(Flags::HOMES) {
+            // The slots the call's state names as homes keep what they hold.
+            self.kill(info.writes - Heaps::SLOT);
+            let (_, entries) = self.g.entries(Val(i.c));
+            let mut homes = [0u64; 4];
+            for &[r, _] in entries {
+                if r & super::HOME != 0 {
+                    let r = (r & !super::HOME) as usize;
+                    homes[r / 64] |= 1 << (r % 64);
+                }
+            }
+            // Every register's where the frame's size was not given.
+            let n = if self.slots == 0 {
+                256
+            } else {
+                self.slots.min(256)
+            };
+            for r in 0..n as usize {
+                if homes[r / 64] & 1 << (r % 64) == 0 {
+                    self.version += 1;
+                    self.table
+                        .set(Key::heap(SLOT_KEYS + r as u32), self.version);
+                }
             }
         } else if !info.writes.is_empty() {
             self.kill(info.writes);
@@ -742,6 +780,10 @@ impl Emitter {
             | Op::Br
             | Op::Ret
             | Op::CallHelper
+            | Op::Call
+            | Op::CallEntry
+            | Op::CallLevel
+            | Op::Result
             | Op::IsType
             | Op::BoxI64
             | Op::UnboxI64

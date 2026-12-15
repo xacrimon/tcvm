@@ -32,6 +32,9 @@ pub(crate) const SHIM: usize = offset_of!(crate::env::thread::ThreadState<'stati
 pub(crate) const LEVEL_RET: usize = JIT + offset_of!(JitRuntime, level_ret);
 pub(crate) const LEVEL_LAND: usize = JIT + offset_of!(JitRuntime, level_land);
 pub(crate) const JUMP_TARGET: usize = JIT + offset_of!(JitRuntime, jump_target);
+/// `JitRuntime::enter` and `jit_enter`, the handlers a level call runs.
+pub(crate) const ENTER: usize = JIT + offset_of!(JitRuntime, enter);
+pub(crate) const JIT_ENTER: usize = JIT + offset_of!(JitRuntime, jit_enter);
 /// The runtime register's value for `ctx` (the `State`'s address), and the
 /// word at `off` from it.
 pub(crate) fn rt_word(ctx: crate::lua::Context<'_>) -> usize {

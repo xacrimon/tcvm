@@ -37,6 +37,28 @@ pub(crate) struct Selected {
     pub(crate) exits: Vec<Exit>,
     pub(crate) entries: Vec<(u8, SRep, Src)>,
     pub(crate) layout: Layout,
+    pub(crate) calls: Vec<Call>,
+    /// The calls' homes, then their site values' representations, by runs
+    /// (`Call`).
+    pub(crate) homes: Vec<u8>,
+    pub(crate) site_reps: Vec<(SRep, u8)>,
+}
+
+/// A Lua call of the code (`CallEntry`, `CallLevel`): what its site record
+/// is made of.
+pub(crate) struct Call {
+    /// The instruction; its list's words before the site values.
+    pub(crate) inst: u32,
+    pub(crate) own: u32,
+    /// The header's slot and the call's pc.
+    pub(crate) hdr: u8,
+    pub(crate) pc: u32,
+    pub(crate) level: bool,
+    /// Its homes, `Selected::homes[homes.0..homes.1]`; its site values'
+    /// representations (with the tag that boxes an `SRep::Obj`), in list
+    /// order, `Selected::site_reps[reps.0..reps.1]`.
+    pub(crate) homes: (u32, u32),
+    pub(crate) reps: (u32, u32),
 }
 
 impl Default for Selected {
@@ -46,6 +68,9 @@ impl Default for Selected {
             exits: Vec::new(),
             entries: Vec::new(),
             layout: Layout::default(),
+            calls: Vec::new(),
+            homes: Vec::new(),
+            site_reps: Vec::new(),
         }
     }
 }
@@ -71,6 +96,19 @@ pub(crate) struct Emitted {
     /// The 8-byte word holding the region pointer.
     pub(crate) region_word: u32,
     pub(crate) exits: Vec<ExitOut>,
+    /// A function region's fast entry (`Region::fast_entry`).
+    pub(crate) fast_entry: Option<u32>,
+    pub(crate) sites: Vec<SiteOut>,
+}
+
+/// A call's site after allocation: its return address's offset, and its
+/// site map's entries.
+pub(crate) struct SiteOut {
+    pub(crate) key: u32,
+    pub(crate) hdr: u8,
+    pub(crate) pc: u32,
+    pub(crate) level: bool,
+    pub(crate) entries: Vec<SnapEntry>,
 }
 
 /// Loop rotation (V8's `ComputeAssemblyOrder`, with any exiting block as the

@@ -89,6 +89,7 @@ pub(crate) fn c_abi() -> crate::jit::backend::vcode::CAbi {
         ],
         ret: [preg_int(0), preg_float(0)],
         caller_saved: caller_saved(),
+        allocatable: allocatable(),
     }
 }
 
@@ -338,20 +339,51 @@ pub(crate) unsafe extern "C" fn direct_miss() {
     )
 }
 
-/// A fast callee's entry checks failed: on to its caller's slow path, which
-/// the caller's site table names by the return address in x30. Every path here has the arguments in the callee's slots, and the
-/// pinned registers and `insn` are callee-saved.
+/// A fast callee's entry checks failed before its frame opened, x30 the
+/// call's return address, `BASE` the callee's and the count in x20: the call
+/// goes on in a level, `jit_call_miss` having made the header the level's,
+/// running `jit_enter` and returning to the call's return address with
+/// `BASE` the callee's again, as a compiled callee's `ret` would.
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn call_miss() {
     core::arch::naked_asm!(
-        "stp x29, x30, [sp, #-16]!",
+        "stp x29, x30, [sp, #-32]!",
         "mov x29, sp",
+        "stp x20, x22, [sp, #16]",
         "mov x0, x30",
+        "mov x1, x22",
         "bl {target}",
-        "mov x16, x0",
-        "ldp x29, x30, [sp], #16",
-        "br x16",
+        "ldp x20, x22, [sp, #16]",
+        "ldp x29, x30, [sp], #32",
+        "sub x21, x22, #32",
+        "mov x17, x22",
+        "ldr x23, [x25, #{record}]",
+        "ldr x23, [x23, #{rt_of_level}]",
+        "ldr x16, [x23, #{jit_enter}]",
+        "b {jit_level}",
         target = sym crate::jit::jit_call_miss,
+        record = const crate::jit::layout::RECORD,
+        rt_of_level = const RT_OF_LEVEL,
+        jit_enter = const crate::jit::layout::JIT_ENTER,
+        jit_level = sym jit_level,
+    )
+}
+
+/// `CallLevel`: the call whose header compiled code wrote, at x21 with the
+/// count in x20, run by `enter` in a level that returns to x30, `BASE` the
+/// caller's throughout.
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn level_call() {
+    core::arch::naked_asm!(
+        "add x17, x21, #32",
+        "ldr x23, [x25, #{record}]",
+        "ldr x23, [x23, #{rt_of_level}]",
+        "ldr x16, [x23, #{enter}]",
+        "b {jit_level}",
+        record = const crate::jit::layout::RECORD,
+        rt_of_level = const RT_OF_LEVEL,
+        enter = const crate::jit::layout::ENTER,
+        jit_level = sym jit_level,
     )
 }
 
@@ -488,7 +520,8 @@ pub(crate) fn cold_address(h: crate::jit::ir::ops::Helper) -> usize {
         | H::StrSub
         | H::StrByte
         | H::TInsert
-        | H::TRemove => crate::jit::bug!("no cold stub for {h:?}"),
+        | H::TRemove
+        | H::LandResults => crate::jit::bug!("no cold stub for {h:?}"),
     };
     p as usize
 }

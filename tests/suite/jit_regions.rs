@@ -201,14 +201,13 @@ fn boxes_outside_loops_are_collected() {
 
 /// An exit at an instruction the compiler has no code for recompiles
 /// nothing: one taken `EXIT_HOT << MAX_RETRIES` (640) times gives its entry
-/// up.
+/// up. The instruction is a `CLOSURE`, which has no code until step 4d.
 #[test]
 fn a_hot_unsupported_exit_gives_up_without_compiling() {
-    let src = "local function f(x) return x + 1 end
-        local s = 0
+    let src = "local s = 0
         for i = 1, 2000 do
           s = s + i % 7
-          if i % 2 == 0 then s = f(s) end
+          if i % 2 == 0 then local h = function() return 1 end s = s + 1 end
         end
         return tostring(s)";
     assert_eq!(result(src, true), "7000");
@@ -279,7 +278,8 @@ fn a_leave_enters_the_region_it_lands_on() {
     assert_eq!(result(src, true), "12000");
     let stats = compiles_hot(src, false, u16::MAX, 2);
     if JIT {
-        assert_eq!(count(&stats, "jit compiled FORLOOP_I"), 2, "{stats}");
+        // `g`'s two loops, and the chunk's, which calls `g` through a level.
+        assert_eq!(count(&stats, "jit compiled FORLOOP_I"), 3, "{stats}");
         assert_eq!(count(&stats, "jit compiled FUNC"), 0, "{stats}");
         assert!(count(&stats, "jit exit Leave") <= 60, "{stats}");
     }
@@ -5551,4 +5551,163 @@ fn compare_errors_reach_the_interpreter() {
     );
     compiles_cleanly(src, false);
     compiles_at_first_count(src, false);
+}
+
+// --- Lua calls (step 4a) ---------------------------------------------------
+
+/// A compiled callee's fast entry with fewer, as many and more arguments
+/// than it has parameters, and none to more results than it returns.
+#[test]
+fn calls_take_any_arity_and_results() {
+    let src = "local function two(a, b) return a, b end
+        local function three(a, b, c) return c end
+        local function none() end
+        local function many() return 1, 2, 3 end
+        local acc = 0
+        for i = 1, 300 do
+          local x, y = two(i)
+          local z = three(i, i + 1)
+          local w = three(i, i, i, i)
+          none()
+          local p, q, r, t = many()
+          acc = acc + x + (y or 0) + (z or 0) + w + p + q + r + (t or 0)
+        end
+        return tostring(acc)";
+    assert_eq!(result(src, false), "92100");
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        // The four callees; the loop calling them leaves once, at its end.
+        assert_eq!(count(&stats, "jit compiled FUNC"), 4, "{stats}");
+        assert_eq!(count(&stats, "jit exit Leave"), 1, "{stats}");
+    }
+}
+
+/// Results up to `top`: a call's all landed for the next call's arguments
+/// (`f(g())`), for a return (`return x, f()`), and for a native.
+#[test]
+fn calls_with_counts_up_to_top() {
+    let src = "local function many(n)
+          if n % 3 == 0 then return end
+          if n % 3 == 1 then return n end
+          return n, n * 2, n * 3
+        end
+        local function add3(a, b, c) return (a or 0) + (b or 0) + (c or 0) end
+        local function wrap(n) return n, many(n) end
+        local acc = 0
+        for i = 1, 300 do
+          acc = acc + add3(many(i))
+          local a, b, c, d = wrap(i)
+          acc = acc + a + (b or 0) + (c or 0) + (d or 0)
+          acc = acc + select('#', many(i))
+        end
+        return tostring(acc)";
+    assert_eq!(result(src, false), "256050");
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit unsupported CALL"), 0, "{stats}");
+        assert_eq!(count(&stats, "jit unsupported RETURN"), 0, "{stats}");
+    }
+}
+
+/// What the fast path does not take goes through a level: a native, a vararg
+/// callee, a table with `__call`.
+#[test]
+fn calls_of_natives_varargs_and_callables() {
+    let src =
+        "local obj = setmetatable({k = 5}, {__call = function(self, x) return x + self.k end})
+        local function va(...) return select('#', ...) end
+        local acc = 0
+        for i = 1, 300 do
+          acc = acc + math.floor(i / 3) + va(i, i) + obj(i) + #tostring(i)
+        end
+        return tostring(acc)";
+    assert_eq!(result(src, false), "62992");
+    compiles_hot(src, false, 2, 2);
+}
+
+/// A call of a value that is no function raises from the level, which
+/// `pcall` below the compiled caller catches.
+#[test]
+fn a_call_of_no_function_raises() {
+    let src = "local function call(f, x) local r = f(x) return r end
+        local msgs = {}
+        for i = 1, 300 do
+          local ok, e = pcall(call, i % 100 == 0 and i or tostring, i)
+          if not ok then msgs[#msgs + 1] = e end
+        end
+        return table.concat(msgs, '|')";
+    let r = result(src, false);
+    assert_eq!(
+        r.matches("attempt to call a number value").count(),
+        3,
+        "{r}"
+    );
+    compiles_hot(src, false, 2, 2);
+}
+
+/// Recursion to a stack overflow through compiled calls: the native stack's
+/// budget and the window's growth send calls through a level (both misses),
+/// the overflow unwinds through compiled frames, and calls go on after.
+#[test]
+fn deep_recursion_overflows_and_recovers() {
+    let src =
+        "local function rec(n) if n == 0 then return 0 end local r = rec(n - 1) return r + 1 end
+        local ok, e = pcall(rec, 10000000)
+        local after = rec(1000)
+        return tostring(ok) .. ' ' .. tostring(after) .. ' ' .. tostring(e)";
+    let r = result(src, false);
+    assert!(
+        r.starts_with("false 1000 ") && r.ends_with("stack overflow"),
+        "{r}"
+    );
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit compiled FUNC"), 1, "{stats}");
+    }
+}
+
+/// A callee of compiled code yields from inside a coroutine and resumes.
+#[test]
+fn a_callee_of_compiled_code_yields() {
+    let src = "local function y(i) coroutine.yield(i) return i end
+        local co = coroutine.wrap(function()
+          local s = 0
+          for i = 1, 300 do s = s + y(i) end
+          coroutine.yield(s)
+        end)
+        local acc = 0
+        for i = 1, 301 do acc = acc + co() end
+        return tostring(acc)";
+    assert_eq!(result(src, false), "90300");
+    compiles_hot(src, false, 2, 2);
+}
+
+/// A compiled callee allocating while its compiled caller keeps a table
+/// across the call in a stack slot alone (`mk`'s result is in no frame
+/// slot), under collections at every chance: the call's site map traces it.
+#[test]
+fn values_across_calls_survive_collections() {
+    let src = "local function mk(i) return {i} end
+        local function churn(n) local t for i = 1, n do t = {-1} end return 0 end
+        local acc = 0
+        for i = 1, 30 do
+          local t = mk(i)
+          churn(100)
+          acc = acc + t[1]
+        end
+        return tostring(acc)";
+    assert_eq!(result(src, false), "465");
+    compiles_hot(src, false, 2, 2);
+    let mut lua = Lua::new();
+    lua.set_jit_hot(2, 2);
+    lua.set_gc_stress(7);
+    lua.load_all();
+    let ex = start_on(&mut lua, src);
+    lua.finish(&ex)
+        .unwrap_or_else(|e| panic!("{src:?} failed: {e:?}"));
+    let got = lua.enter(|ctx| {
+        let v: Value = ctx.fetch(&ex).take_result(ctx).expect("one result");
+        String::from_utf8_lossy(v.get_string().expect("a string result").as_bytes()).into_owned()
+    });
+    assert_eq!(got, "465");
 }

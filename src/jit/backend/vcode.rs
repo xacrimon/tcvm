@@ -70,6 +70,18 @@ pub(crate) enum List {
     CArgs,
     /// Uses read at the late point from wherever each value is.
     AnyLoc,
+    /// The definitions and uses its row pins to registers, in order, the
+    /// definitions first (`MInst::n` of them); then the site values: what
+    /// lives across the call, each read at the late point from a stack
+    /// slot, which its site map names.
+    Pinned(&'static Pins),
+}
+
+/// A `List::Pinned`'s registers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Pins {
+    pub(crate) defs: &'static [PReg],
+    pub(crate) uses: &'static [PReg],
 }
 
 /// The registers an instruction overwrites beside its definitions.
@@ -78,6 +90,9 @@ pub(crate) enum Clobbers {
     None,
     /// The C caller-saved registers (`CAbi::caller_saved`).
     CallerSaved,
+    /// Every register the allocator hands out (`CAbi::allocatable`): a
+    /// Lua callee keeps none for its caller.
+    Allocatable,
 }
 
 /// An instruction as the block layout sees it (`emit::thread_jumps`,
@@ -120,7 +135,7 @@ impl Row {
             .count()
     }
 
-    fn slot_of(&self, kind: Slot) -> Option<usize> {
+    pub(crate) fn slot_of(&self, kind: Slot) -> Option<usize> {
         self.slots.iter().position(|&s| s == kind)
     }
 
@@ -164,6 +179,7 @@ pub(crate) struct CAbi {
     pub(crate) args: [[PReg; 8]; 2],
     pub(crate) ret: [PReg; 2],
     pub(crate) caller_saved: PRegSet,
+    pub(crate) allocatable: PRegSet,
 }
 
 fn class_index(c: RegClass) -> usize {
@@ -415,7 +431,30 @@ impl VCode {
                 }
                 Operand::reg_fixed_use(v, abi.args[c][before])
             }
+            List::Pinned(p) if j < p.defs.len() => Operand::reg_fixed_def(v, p.defs[j]),
+            List::Pinned(p) if j < p.defs.len() + p.uses.len() => {
+                Operand::reg_fixed_use(v, p.uses[j - p.defs.len()])
+            }
+            List::Pinned(_) => {
+                Operand::new(v, OperandConstraint::Stack, Kind::Use, OperandPos::Late)
+            }
             List::None => bug!("operand {k} of {}", row.name),
+        }
+    }
+
+    /// The virtual registers `m` defines and uses, before it is pushed:
+    /// `f(v, def)` for each operand.
+    pub(crate) fn each_operand(&self, m: &MInst, mut f: impl FnMut(usize, bool)) {
+        let row = &self.rows[m.op as usize];
+        for (k, s) in row.slots.iter().enumerate() {
+            if let Slot::Reg { def, .. } = *s {
+                f(m.ops[k] as usize, def);
+            }
+        }
+        let (start, len) = list_of(row, m);
+        for j in 0..len as usize {
+            let def = j < m.n as usize && row.list != List::AnyLoc;
+            f(self.pool[start as usize + j] as usize, def);
         }
     }
 
@@ -431,8 +470,11 @@ impl VCode {
         let row = self.row(i);
         match row.clobbers {
             Clobbers::None => PRegSet::empty(),
-            Clobbers::CallerSaved => {
-                let mut set = abi.caller_saved;
+            Clobbers::CallerSaved | Clobbers::Allocatable => {
+                let mut set = match row.clobbers {
+                    Clobbers::CallerSaved => abi.caller_saved,
+                    _ => abi.allocatable,
+                };
                 for k in 0..self.operands_of(i).1 {
                     let op = self.operand(abi, i, k);
                     if let (Kind::Def, OperandConstraint::FixedReg(p)) =

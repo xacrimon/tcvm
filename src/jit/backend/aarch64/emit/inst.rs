@@ -4,8 +4,7 @@
 //! named here (`jit::rails`).
 
 use super::Em;
-use crate::env::value::NIL;
-use crate::jit::backend::aarch64::abi::{self, BASE, INSN, PC, THREAD};
+use crate::jit::backend::aarch64::abi::{self, BASE, THREAD};
 use crate::jit::backend::aarch64::asm::{self, Cond, Extend, FP, Gpr, LR, Label, SP};
 use crate::jit::backend::aarch64::inst::{MOp, Sz};
 use crate::jit::bug;
@@ -42,6 +41,7 @@ impl Em<'_> {
                 match (op, Sz::of(m.sz)) {
                     (MOp::Ldr, Sz::X) => self.a.ldr(t, n, off),
                     (MOp::Ldr, Sz::W) => self.a.ldr_w(t, n, off),
+                    (MOp::Ldr, Sz::B) => self.a.ldrb(t, n, off),
                     (_, Sz::X) => self.a.str(t, n, off),
                     (_, Sz::W) => self.a.str_w(t, n, off),
                     (_, w) => bug!("no load or store of {w:?}"),
@@ -153,19 +153,15 @@ impl Em<'_> {
             MOp::BExit => self.a.b(self.exit_labels[imm as usize]),
             MOp::Call => (self.a).bl_far(crate::jit::helpers::address(Helper::of(imm as u16))),
             MOp::CallCold => (self.a).bl_far(abi::cold_address(Helper::of(imm as u16))),
+            MOp::CallEntry => self.a.blr(self.r(i, 0)),
+            MOp::CallLevel => self.a.bl_far(abi::level_call as *const () as usize),
+            MOp::AddBase => self.a.add_imm(asm::Sz::X, BASE, BASE, imm as u64),
+            MOp::SubBase => self.a.sub_imm(asm::Sz::X, BASE, BASE, imm as u64),
+            // To a compiled caller, or to `level_land` for a frame dispatch
+            // entered; the results are in their registers.
             MOp::Ret => {
-                // To a compiled caller, or to `level_land` for a frame
-                // dispatch entered.
-                let (a, n) = (imm as u64 & 0xff, imm as u64 >> 8);
-                if n == 0 {
-                    self.a.mov_imm(Gpr(0), NIL);
-                } else {
-                    self.a.ldr(Gpr(0), BASE, a as i32 * 8);
-                }
                 self.a.ldp(FP, LR, SP, 0);
                 self.a.add_imm(asm::Sz::X, SP, SP, self.frame as u64);
-                self.a.movz(asm::Sz::X, INSN, n as u16, 0);
-                self.a.add_imm(asm::Sz::X, PC, BASE, a * 8);
                 self.a.ret();
             }
         }

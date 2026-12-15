@@ -444,7 +444,8 @@ impl Emitter {
             }
             K32 | K64 | KF64 | KObj | Base | Thread | Load | Store | LoadIdx | StoreIdx
             | SlotLoad | SlotStore | Deopt | LazyExit | FrameState | Param | Jump | Ret
-            | CallHelper | GetIndex | SetIndex | GetField | SetField | Barrier | Len => None,
+            | CallHelper | Call | CallEntry | CallLevel | Result | GetIndex | SetIndex
+            | GetField | SetField | Barrier | Len => None,
             Concat => (self.lowered).then(|| self.helped(Helper::Concat, 0, &[a, b], c)),
             ForStart | ForStep | ForLimit | ForSkip => self.for_prep(i),
             ForMore | ForNext => self.for_step(i),

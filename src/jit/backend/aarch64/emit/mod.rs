@@ -2,15 +2,22 @@
 //! instruction per `MInst` (`inst`), the edges' move stubs, the dispatch
 //! entry, the exit stubs and the region's exit trampoline.
 
-use crate::jit::backend::aarch64::abi::{self, BASE, FRAME_SPILLS, MAX_SPILLS, THREAD, X16, X17};
-use crate::jit::backend::aarch64::asm::{Asm, FP, Fpr, Gpr, Label, Shift, Sz, ZR};
-use crate::jit::backend::emit::{Emitted, ExitOut, Selected, Src, rotate_loops, thread_jumps};
+use crate::jit::backend::aarch64::abi::{
+    self, BASE, FRAME_SPILLS, INSN, MAX_SPILLS, THREAD, X16, X17,
+};
+use crate::jit::backend::aarch64::asm::{
+    Asm, Cond, Extend, FP, Fpr, Gpr, Label, SP, Shift, Sz, ZR,
+};
+use crate::jit::backend::aarch64::inst::MOp;
+use crate::jit::backend::emit::{
+    Emitted, ExitOut, Selected, SiteOut, Src, rotate_loops, thread_jumps,
+};
 use crate::jit::backend::ra::{Edit, InstOrEdit, Output};
 use crate::jit::backend::reg::{Allocation, Block, Inst, PReg, RegClass};
 use crate::jit::backend::vcode::{Pin, Remat, VCode};
 use crate::jit::bug;
 use crate::jit::compile::Bail;
-use crate::jit::region::{Loc, SnapEntry};
+use crate::jit::region::{Loc, SRep, SnapEntry};
 
 mod inst;
 
@@ -53,8 +60,22 @@ fn spill_off(slot: usize) -> i32 {
     (FRAME_SPILLS + 8 * slot) as i32
 }
 
-/// `rt` is the runtime's address, which helpers take.
-pub(crate) fn emit(s: &Selected, out: &Output, rt: u64) -> Result<Emitted, Bail> {
+/// What a function region's fast entry checks: the slots its frame takes
+/// and its parameters.
+#[derive(Clone, Copy)]
+pub(crate) struct Fast {
+    pub(crate) window: u32,
+    pub(crate) params: u32,
+}
+
+/// `rt` is the runtime's address, which helpers take; `fast` asks for a
+/// fast entry.
+pub(crate) fn emit(
+    s: &Selected,
+    out: &Output,
+    rt: u64,
+    fast: Option<Fast>,
+) -> Result<Emitted, Bail> {
     if out.num_spillslots > MAX_SPILLS {
         return Err(Bail::TooLarge);
     }
@@ -85,6 +106,8 @@ pub(crate) fn emit(s: &Selected, out: &Output, rt: u64) -> Result<Emitted, Bail>
         .count();
     let loops = &s.layout.loops;
     let tops = rotate_loops(&s.vcode, loops, &em.labels, &em.dest, &mut laid, hot);
+    // Each call's return address.
+    let mut returns: Vec<(usize, Label)> = Vec::new();
     for (at, &b) in laid.iter().enumerate() {
         let next = laid.get(at + 1).map(|&x| em.labels[x as usize]);
         // A rotated loop's top, past the jump into its header: padding
@@ -96,7 +119,15 @@ pub(crate) fn emit(s: &Selected, out: &Output, rt: u64) -> Result<Emitted, Bail>
         for ie in out.block_insts_and_edits(&s.vcode, Block::new(b as usize)) {
             match ie {
                 InstOrEdit::Edit(e) => em.edit(e),
-                InstOrEdit::Inst(i) => em.inst(i.index(), b as usize, next),
+                InstOrEdit::Inst(i) => {
+                    em.inst(i.index(), b as usize, next);
+                    let op = MOp::of(s.vcode.insts[i.index()].op);
+                    if matches!(op, MOp::CallEntry | MOp::CallLevel) {
+                        let l = em.a.new_label();
+                        em.a.bind(l);
+                        returns.push((i.index(), l));
+                    }
+                }
             }
         }
     }
@@ -114,6 +145,40 @@ pub(crate) fn emit(s: &Selected, out: &Output, rt: u64) -> Result<Emitted, Bail>
     em.a.bind(dispatch);
     em.a.adr(X16, em.labels[0]);
     em.a.b_far(addr!(abi::level_enter));
+    // Where a Lua caller enters (`abi::call_miss` for its misses): the
+    // frame's window and the native stack checked, missing parameters nil
+    // (section 8.3's region-entry exception), on to the frame's opening.
+    let fast_entry = fast.map(|f| {
+        let (entry, miss) = (em.a.new_label(), em.a.new_label());
+        let (x9, x10) = (Gpr(9), Gpr(10));
+        em.a.align(16);
+        em.a.bind(entry);
+        em.a.mov_sp(x9, SP);
+        em.a.ldr(x10, THREAD, crate::jit::layout::NATIVE_LIMIT as i32);
+        em.a.cmp(Sz::X, x9, x10);
+        em.a.b_cond(Cond::Lo, miss);
+        em.a.ldr(x9, THREAD, crate::jit::layout::THREAD_STACK_END as i32);
+        em.a.add_imm(Sz::X, x10, BASE, 8 * f.window as u64);
+        em.a.cmp(Sz::X, x10, x9);
+        em.a.b_cond(Cond::Hi, miss);
+        if f.params > 0 {
+            let (fill, more) = (em.a.new_label(), em.a.new_label());
+            em.a.cmp_imm(Sz::X, INSN, f.params as u64);
+            em.a.b_cond(Cond::Lo, fill);
+            em.a.b(em.labels[0]);
+            em.a.bind(fill);
+            em.a.mov_imm(x9, crate::env::value::NIL);
+            em.a.bind(more);
+            em.a.str_idx(x9, BASE, INSN, Extend::Lsl, true);
+            em.a.add_imm(Sz::X, INSN, INSN, 1);
+            em.a.cmp_imm(Sz::X, INSN, f.params as u64);
+            em.a.b_cond(Cond::Lo, more);
+        }
+        em.a.b(em.labels[0]);
+        em.a.bind(miss);
+        em.a.b_far(addr!(abi::call_miss));
+        entry
+    });
     // One stub per exit and the region's exit trampoline, which they share.
     let exit_region = em.a.new_label();
     for k in 0..em.exit_labels.len() {
@@ -127,7 +192,24 @@ pub(crate) fn emit(s: &Selected, out: &Output, rt: u64) -> Result<Emitted, Bail>
     em.a.orr_shift(Sz::X, X16, X17, X16, Shift::Lsl, 48);
     em.a.b_far(addr!(abi::exit_common));
     let at = |l: Label| em.a.label_offset(l) as u32;
+    let sites = (s.calls.iter())
+        .map(|c| {
+            let ret = returns.iter().find(|r| r.0 == c.inst as usize);
+            let ret = ret
+                .unwrap_or_else(|| bug!("a call without its return address"))
+                .1;
+            SiteOut {
+                key: at(ret),
+                hdr: c.hdr,
+                pc: c.pc,
+                level: c.level,
+                entries: site_map(s, out, c),
+            }
+        })
+        .collect();
     Ok(Emitted {
+        fast_entry: fast_entry.map(at),
+        sites,
         entry: at(dispatch),
         num_spills: out.num_spillslots as u32,
         frame_size: em.frame,
@@ -135,6 +217,33 @@ pub(crate) fn emit(s: &Selected, out: &Output, rt: u64) -> Result<Emitted, Bail>
         exits: (0..s.exits.len()).map(|k| exit_out(s, out, k)).collect(),
         asm: em.a,
     })
+}
+
+/// A call's site map: each site value's stack slot and representation, and
+/// the homes, whose frame slots hold their values.
+fn site_map(s: &Selected, out: &Output, c: &crate::jit::backend::emit::Call) -> Vec<SnapEntry> {
+    let allocs = out.inst_allocs(&s.vcode, Inst::new(c.inst as usize));
+    let first = s.vcode.row(c.inst as usize).regs() + c.own as usize;
+    let reps = &s.site_reps[c.reps.0 as usize..c.reps.1 as usize];
+    let mut entries: Vec<SnapEntry> = (reps.iter().enumerate())
+        .map(|(j, &(rep, tag))| {
+            let Some(slot) = allocs[first + j].as_stack() else {
+                bug!("a site value in no stack slot");
+            };
+            SnapEntry {
+                reg: if rep == SRep::Obj { tag } else { 0 },
+                rep,
+                loc: Loc::Spill(slot.index() as u16),
+            }
+        })
+        .collect();
+    let homes = &s.homes[c.homes.0 as usize..c.homes.1 as usize];
+    entries.extend(homes.iter().map(|&r| SnapEntry {
+        reg: r,
+        rep: SRep::Val,
+        loc: Loc::Slot(r),
+    }));
+    entries
 }
 
 /// The runtime record of an exit: each entry's location after allocation.

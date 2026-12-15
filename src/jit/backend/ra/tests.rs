@@ -11,11 +11,21 @@ use rand_pcg::Pcg64;
 use super::{Ctx, Env, Output};
 use crate::jit::backend::reg::{Block as RBlock, Inst, PReg, PRegSet, ProgPoint, RegClass, VReg};
 use crate::jit::backend::vcode::{
-    CAbi, Clobbers, Constraint, Flow, List, MInst, Remat, Row, Slot, VCode,
+    CAbi, Clobbers, Constraint, Flow, List, MInst, Pins, Remat, Row, Slot, VCode,
 };
 
 const INTS: [usize; 8] = [0, 1, 2, 3, 4, 5, 19, 20];
 const FLOATS: [usize; 5] = [0, 1, 2, 3, 8];
+
+/// A Lua call's pinned list: three results, then the count.
+static CALL_PINS: Pins = Pins {
+    defs: &[
+        PReg::new(0, RegClass::Int),
+        PReg::new(19, RegClass::Int),
+        PReg::new(20, RegClass::Int),
+    ],
+    uses: &[PReg::new(19, RegClass::Int)],
+};
 
 fn int(r: usize) -> PReg {
     PReg::new(r, RegClass::Int)
@@ -38,6 +48,7 @@ fn env() -> Env {
             args: [INTS.map(int), [0, 1, 2, 3, 8, 9, 10, 11].map(float)],
             ret: [int(0), float(0)],
             caller_saved: caller_saved(),
+            allocatable: all_regs(),
         },
     }
 }
@@ -240,7 +251,7 @@ impl Gen {
             }
         }
         let mut defs = Vec::new();
-        let i = match self.rng.random_range(0..10) {
+        let i = match self.rng.random_range(0..11) {
             0..=5 => {
                 // A list takes two of the three slots.
                 let snap = self.rng.random_ratio(30, 100);
@@ -310,6 +321,27 @@ impl Gen {
                 }
                 let mut i = I::new(&[]).with_list(List::CArgs, n, words);
                 i.clobbers = Clobbers::CallerSaved;
+                i
+            }
+            10 => {
+                // A Lua call: its results and count pinned, the values that
+                // live across it in stack slots, every register clobbered.
+                let ints: Vec<VReg> = (avail.iter().copied())
+                    .filter(|v| v.class() == RegClass::Int)
+                    .collect();
+                let Some(count) = self.pick(&ints) else {
+                    return;
+                };
+                let results: Vec<VReg> = (0..3).map(|_| self.v.new_vreg(RegClass::Int)).collect();
+                let mut words = results.clone();
+                words.push(count);
+                let mut across = self.snapshot(avail);
+                across.sort_by_key(|v| v.vreg());
+                across.dedup();
+                words.extend(across);
+                defs.extend(results);
+                let mut i = I::new(&[]).with_list(List::Pinned(&CALL_PINS), 3, words);
+                i.clobbers = Clobbers::Allocatable;
                 i
             }
             _ => {
