@@ -69,16 +69,22 @@ return get(mk(77)) .. " " .. get(mk(78))
 /// another class than the dead holder's, whose compiled read it must not
 /// take. Each holder's class has two metatables, so its tables are in the
 /// shape a later member's tables would get.
+///
+/// The holders are amid a run of tables that fills whole heap blocks (409
+/// each), which `junk` refills table for table. Seven blocks in, as the first
+/// blocks freed go to the last chunk's other objects; both arrays are made at
+/// full size, too large for a block.
+/// The reuse is this heap's, not `lua`'s.
 #[cfg(jit)]
 #[test]
 fn dead_holder_address_reused() {
     let src = r#"
 gets, at = {}, {}
 do
-  local pad = {}
+  local run = table.create(6000)
+  for i = 1, 6000 do run[i] = {m = i} end
   for k = 1, 8 do
-    for _ = 1, 100 do pad[#pad + 1] = {m = 0} end
-    local h = {m = k}
+    local h = run[3000 + k]
     at[tostring(h)] = k
     local m1, m2 = {__index = h}, {__index = h}
     setmetatable({}, m1) setmetatable({}, m2)
@@ -89,7 +95,7 @@ do
   end
 end
 --full
-junk = {}
+junk = table.create(6000)
 for i = 1, 6000 do junk[i] = {m = -i} end
 local reused, wrong = 0, 0
 for i = 1, 6000 do
@@ -99,24 +105,14 @@ for i = 1, 6000 do
     if gets[k](setmetatable({}, {__index = junk[i]})) ~= -i then wrong = wrong + 1 end
   end
 end
-return (reused > 0 and "reused" or "none") .. " " .. wrong
+return reused .. " reused, " .. wrong .. " wrong"
 "#;
     let mut lua = Lua::new();
     // The collections and each `get`'s region as written: the holders die at `--full`.
     lua.stop_gc_stress();
     lua.set_jit_inline(false);
     lua.load_all();
-    // An address must be reused for the test to test anything; the test modes that compile
-    // or exit at other times allocate otherwise and may reuse none.
-    let out = run_steps(&mut lua, src).0;
-    let mode = [
-        "TCVM_JIT_HOT_CALL",
-        "TCVM_JIT_HOT_LOOP",
-        "TCVM_JIT_DEOPT_ALL",
-    ]
-    .iter()
-    .any(|v| std::env::var_os(v).is_some());
-    assert!(out == "reused 0" || mode && out == "none 0", "{out}");
+    assert_eq!(run_steps(&mut lua, src).0, "8 reused, 0 wrong");
 }
 
 /// A call site's callee died: one closure, then a prototype whose closures
