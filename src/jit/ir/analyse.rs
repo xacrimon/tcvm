@@ -3,9 +3,10 @@
 //! and representations of the high-level graph's parameters.
 
 use super::access::ARRAY;
-use super::ops::{Flags, Op};
+use super::ops::{ExitTag, Flags, Op};
+use super::sites::Sites;
 use super::types::{Fact, Rep, TypeSet};
-use super::{Block, BlockFlags, Graph, Inst, Val};
+use super::{Block, BlockFlags, Check, Graph, Inst, Loop, Val, Want};
 use super::{arith, compare};
 use crate::jit::build::Spec;
 
@@ -25,7 +26,15 @@ pub(crate) struct Analysis {
     pub(crate) guarded: Vec<Val>,
     /// The loop parameters held as `I64`: integers of either size.
     pub(crate) wide: Vec<Val>,
+    /// The checks made on a loop's entry edge in place of every iteration:
+    /// the loop, the value there and the check.
+    pub(crate) moved: Vec<(Loop, Val, Check)>,
     block_of: Vec<Block>,
+}
+
+/// Whether every iteration of `l` runs `b` before it ends or leaves.
+fn certain(g: &Graph, outs: &[Vec<Block>], b: Block, l: Loop) -> bool {
+    outs[l.idx()].iter().all(|&x| g.dominates(b, x))
 }
 
 /// Whether an instruction stays with no use of its value.
@@ -120,12 +129,18 @@ impl Analysis {
 
     /// The shapes of unresolved parameters, their types known: what every
     /// input that may be a table agrees on, from unseen down to none.
-    fn shapes(&mut self, g: &Graph) {
+    /// `given`: a parameter's, checked on its loop's entry edge.
+    fn shapes(&mut self, g: &Graph, given: impl Fn(usize) -> Option<u8>) {
         const UNSEEN: u8 = u8::MAX;
         let open = |v: usize| g.insts[v].op == Op::Param && g.facts[v].pending();
         let n = g.insts.len();
         self.shape.clear();
-        (self.shape).extend((0..n).map(|v| if open(v) { UNSEEN } else { g.facts[v].shape }));
+        (self.shape).extend((0..n).map(|v| match given(v) {
+            Some(s) => s,
+            None if open(v) => UNSEEN,
+            None => g.facts[v].shape,
+        }));
+        let open = |v: usize| open(v) && given(v).is_none();
         let mut changed = true;
         while std::mem::take(&mut changed) {
             for v in (0..n).filter(|&v| open(v)) {
@@ -154,12 +169,77 @@ impl Analysis {
         }
     }
 
+    /// By loop, the blocks an iteration may end in or the loop be left
+    /// from: its latches, and what branches out of it or leaves the region.
+    /// Code that never ran does not count: reaching it ends the region.
+    fn outs(&self, g: &Graph) -> Vec<Vec<Block>> {
+        let mut outs: Vec<Vec<Block>> = g.loops.iter().map(|_| Vec::new()).collect();
+        for &b in &g.order {
+            let t = g.term(b);
+            let (succs, n) = g.succs(t);
+            let gone = n == 0 && !(t.op == Op::Deopt && t.aux == ExitTag::NeverRan as u16);
+            let mut l = g.block(b).lp;
+            while !l.is_none() {
+                let d = &g.loops[l.idx()];
+                let out = |s: &Block| *s == d.header || !g.loop_within(g.block(*s).lp, l);
+                if gone || succs[..n].iter().any(out) {
+                    outs[l.idx()].push(b);
+                }
+                l = d.parent;
+            }
+        }
+        outs
+    }
+
+    /// Choose the checks that move to a loop's entry edge: those every
+    /// iteration is certain to make, of a value the loop does not change,
+    /// each in front of the outermost loop that holds for; and those of the
+    /// parameters in `tables`.
+    fn place(
+        &mut self,
+        g: &Graph,
+        sites: &Sites,
+        outs: &[Vec<Block>],
+        tables: &[Option<(Check, u32)>],
+        asked: &[Check],
+    ) {
+        self.moved.clear();
+        for (p, t) in tables.iter().enumerate() {
+            if let Some((check, _)) = t {
+                let l = g.block(self.block_of[p]).lp;
+                let entry = Val(g.inputs(check.v)[0]);
+                self.moved.push((l, entry, *check));
+            }
+        }
+        for c in g.checks.iter().chain(asked) {
+            let home = self.block_of[c.v.idx()];
+            let (mut at, mut l) = (c.block, g.block(c.block).lp);
+            let mut best = None;
+            while !l.is_none()
+                && !g.loop_within(g.block(home).lp, l)
+                && g.block(g.loops[l.idx()].header).nfwd == 1
+                && certain(g, outs, at, l)
+            {
+                best = Some(l);
+                at = g.loops[l.idx()].header;
+                l = g.loops[l.idx()].parent;
+            }
+            let Some(l) = best else { continue };
+            if sites.stay.contains(&g.entries(c.state).0)
+                || (self.moved.iter()).any(|(m, v, o)| (*m, *v, o.want) == (l, c.v, c.want))
+            {
+                continue;
+            }
+            self.moved.push((l, c.v, *c));
+        }
+    }
+
     /// Resolve the loop parameters of a high-level graph, once: a parameter
     /// takes the type its uses demand when they agree, one of them runs on
     /// every iteration, and every value coming around the loop has it; its
     /// entry value is then checked on the entry edge unless it has the type
     /// already. Demands only drop, so this ends.
-    pub(crate) fn types(&mut self, g: &Graph) {
+    pub(crate) fn types(&mut self, g: &Graph, sites: &Sites) {
         let n = g.insts.len();
         self.block_of.clear();
         self.block_of.resize(n, Block::NONE);
@@ -167,17 +247,16 @@ impl Analysis {
             let d = g.block(b);
             self.block_of[d.start as usize..d.end as usize].fill(b);
         }
+        let block_of = std::mem::take(&mut self.block_of);
         // What each pending parameter's uses demand: empty for none yet,
         // `ANY` once they disagree or nothing demands on every iteration.
         let mut demand = vec![TypeSet::empty(); n];
         let mut every = vec![false; n];
+        let mut asked: Vec<Check> = Vec::new();
         // A loop's parameter; one that only passes a loop's value on is typed
         // by what it passes.
         let pending = |v: usize| {
-            let header = g
-                .block(self.block_of[v])
-                .flags
-                .contains(BlockFlags::LOOP_HEADER);
+            let header = g.block(block_of[v]).flags.contains(BlockFlags::LOOP_HEADER);
             g.insts[v].op == Op::Param && g.facts[v].pending() && header
         };
         for v in 0..n {
@@ -185,9 +264,25 @@ impl Analysis {
             if !self.live(Val(v as u32), i) {
                 continue;
             }
-            let b = self.block_of[v];
+            let b = block_of[v];
+            let state = match i.op {
+                Op::Arith | Op::Compare | Op::GetIndex | Op::SetIndex => i.c,
+                Op::Unm => i.b,
+                _ => u32::MAX,
+            };
             let mut want = |p: u32, set: TypeSet| {
                 if !pending(p as usize) {
+                    // A check the op's lowering will make, of a value the
+                    // loop may not change.
+                    let one = !matches!(set.unboxed(), Rep::None | Rep::Val);
+                    if state != u32::MAX && one {
+                        asked.push(Check {
+                            v: Val(p),
+                            want: Want::Type(set),
+                            block: b,
+                            state: Val(state),
+                        });
+                    }
                     return;
                 }
                 let d = &mut demand[p as usize];
@@ -196,7 +291,7 @@ impl Analysis {
                 } else {
                     TypeSet::ANY
                 };
-                let header = self.block_of[p as usize];
+                let header = block_of[p as usize];
                 let hd = g.block(header);
                 every[p as usize] |= g.preds(header)[hd.nfwd as usize..]
                     .iter()
@@ -225,8 +320,19 @@ impl Analysis {
                         }
                     }
                 }
-                Op::GetIndex if i.aux & ARRAY != 0 => want(i.b, TypeSet::SMALL),
-                Op::SetIndex if i.aux & ARRAY != 0 => want(g.run(i.a, i.b)[1], TypeSet::SMALL),
+                Op::GetIndex if i.aux & ARRAY != 0 => {
+                    want(i.b, TypeSet::SMALL);
+                    if !pending(i.a as usize) {
+                        want(i.a, TypeSet::TAB);
+                    }
+                }
+                Op::SetIndex if i.aux & ARRAY != 0 => {
+                    let r = g.run(i.a, i.b);
+                    want(r[1], TypeSet::SMALL);
+                    if !pending(r[0] as usize) {
+                        want(r[0], TypeSet::TAB);
+                    }
+                }
                 Op::GetIndex | Op::SetIndex => {}
                 // Only number demands are resolved: a receiver's is none.
                 Op::GetField | Op::SetField | Op::Concat | Op::Len => {}
@@ -333,12 +439,47 @@ impl Analysis {
                 | Op::Truthy => {}
             }
         }
+        // A receiver every iteration finds in one stable shape: its check,
+        // by parameter.
+        let mut tables: Vec<Option<(Check, u32)>> = vec![None; n];
+        let outs = self.outs(g);
+        for v in 0..n {
+            let i = &g.insts[v];
+            if !matches!(i.op, Op::GetField | Op::SetField) || !pending(i.a as usize) {
+                continue;
+            }
+            let site = &sites.fields[i.aux as usize];
+            let state = Val(if i.op == Op::GetField { i.b } else { i.c });
+            let (p, block) = (i.a as usize, block_of[v]);
+            let rec = site.cases[0].rec;
+            let strings = site.string.found != super::sites::Found::None;
+            let l = g.block(block_of[p]).lp;
+            if site.n == 1
+                && !strings
+                && sites.shape_fact(rec) != 0
+                && !sites.stay.contains(&g.entries(state).0)
+                && g.block(block_of[p]).nfwd == 1
+                && certain(g, &outs, block, l)
+                && tables[p].is_none()
+            {
+                let check = Check {
+                    v: Val(i.a),
+                    want: Want::Shape(rec),
+                    block,
+                    state,
+                };
+                tables[p] = Some((check, rec));
+            }
+        }
         for v in 0..n {
             // Only a type a parameter is held unboxed for is checked on entry.
             let held =
                 matches!(demand[v].unboxed(), Rep::I32 | Rep::F64) || demand[v] == TypeSet::INT;
             if !pending(v) || !every[v] || !held {
                 demand[v] = TypeSet::ANY;
+            }
+            if demand[v] != TypeSet::ANY {
+                tables[v] = None;
             }
         }
         // Types forward under the demands, dropping a demand a value coming
@@ -354,6 +495,7 @@ impl Analysis {
                     let i = &g.insts[v];
                     let was = self.ty[v];
                     self.ty[v] = match i.op {
+                        Op::Param if tables[v].is_some() => TypeSet::TAB,
                         Op::Param if pending(v) && demand[v] != TypeSet::ANY => demand[v],
                         Op::Param if i.rep == Rep::Val => (g.inputs(Val(v as u32)).iter())
                             .enumerate()
@@ -482,7 +624,7 @@ impl Analysis {
                 if !pending(v) || demand[v] == TypeSet::ANY {
                     continue;
                 }
-                let nfwd = g.block(self.block_of[v]).nfwd as usize;
+                let nfwd = g.block(block_of[v]).nfwd as usize;
                 let around = &g.inputs(Val(v as u32))[nfwd..];
                 if nfwd != 1
                     || around
@@ -491,6 +633,27 @@ impl Analysis {
                 {
                     demand[v] = TypeSet::ANY;
                     dropped = true;
+                }
+            }
+            if !dropped {
+                self.shapes(g, |v| tables[v].map(|(_, rec)| sites.shape_fact(rec)));
+                for (v, t) in tables.iter_mut().enumerate() {
+                    let Some((_, rec)) = *t else { continue };
+                    let i = &g.insts[v];
+                    let holds = |(k, &x): (usize, &u32)| {
+                        let f = self.input(g, i, k, x);
+                        let s = if f.shape != 0 {
+                            f.shape
+                        } else {
+                            self.shape[x as usize]
+                        };
+                        TypeSet::TAB.contains(f.set) && s == sites.shape_fact(rec)
+                    };
+                    let inputs = g.inputs(Val(v as u32));
+                    if !(inputs.iter().enumerate().skip(1)).all(holds) {
+                        *t = None;
+                        dropped = true;
+                    }
                 }
             }
             if !dropped {
@@ -510,6 +673,7 @@ impl Analysis {
                 }
             }
         }
-        self.shapes(g);
+        self.block_of = block_of;
+        self.place(g, sites, &outs, &tables, &asked);
     }
 }

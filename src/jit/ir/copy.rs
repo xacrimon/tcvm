@@ -6,9 +6,9 @@
 
 use super::analyse::Analysis;
 use super::emit::Emitter;
-use super::ops::{Arg, Dialect, ExitKind, ExitTag, Flags, Op};
+use super::ops::{Arg, BLAME_TESTED, Cc, Dialect, ExitKind, ExitTag, Flags, Op};
 use super::types::{Fact, Rep, TypeSet};
-use super::{Block, BlockFlags, Graph, Inst, Val};
+use super::{Block, BlockFlags, Graph, HOME, Inst, Loop, Val, Want};
 use super::{arith, compare};
 use crate::jit::bug;
 
@@ -28,6 +28,9 @@ pub(crate) struct Copy {
     scratch: Vec<Val>,
     entries: Vec<(u32, Val)>,
     came: Vec<u32>,
+    /// By parameter, the one made for it: itself, another of its block with
+    /// the same inputs, or none where nothing uses it.
+    made: Vec<Val>,
 }
 
 /// The representation a parameter of this type has.
@@ -73,6 +76,9 @@ impl Copy {
     fn pass(&mut self, g: &Graph, a: &Analysis, e: &mut Emitter, to: Block, from_pred: usize) {
         let d = g.block(to);
         let entry = from_pred < d.nfwd as usize && d.flags.contains(BlockFlags::LOOP_HEADER);
+        if entry {
+            self.checks(g, a, e, d.lp);
+        }
         self.scratch.clear();
         for p in d.start..d.end {
             let i = &g.insts[p as usize];
@@ -80,7 +86,7 @@ impl Copy {
                 break;
             }
             // One without a use is not made, nor need its inputs be.
-            if !a.live(Val(p), i) {
+            if self.made[p as usize] != Val(p) {
                 continue;
             }
             let set = a.ty[p as usize];
@@ -93,6 +99,67 @@ impl Copy {
             };
             let v = Copy::convert(e, v, rep_of(a, Val(p), i, set), set, state);
             self.scratch.push(v);
+        }
+    }
+
+    /// Decide the parameters made (`made`). A loop's counter and its copy
+    /// for the body are two with the same inputs: of those, the one whose
+    /// type is known best, which holds for the others.
+    fn params(&mut self, g: &Graph, a: &Analysis) {
+        self.made.clear();
+        self.made.resize(g.insts.len(), Val::NONE);
+        for &b in &g.order {
+            let d = g.block(b);
+            let ps = (d.start..d.end).take_while(|&p| g.insts[p as usize].op == Op::Param);
+            let live: Vec<u32> = (ps.filter(|&p| a.live(Val(p), &g.insts[p as usize]))).collect();
+            for &p in &live {
+                let same = |q: &u32| {
+                    let (x, y) = (&g.insts[p as usize], &g.insts[*q as usize]);
+                    x.rep == y.rep && g.inputs(Val(p)) == g.inputs(Val(*q))
+                };
+                let best = live.iter().copied().filter(same);
+                let best = best.min_by_key(|&q| a.ty[q as usize].bits().count_ones());
+                self.made[p as usize] = best.map_or(Val(p), Val);
+            }
+        }
+    }
+
+    /// The checks loop `l` makes on its entry edge. Each leaves to the
+    /// loop's entry, recording at the site it stands for.
+    fn checks(&mut self, g: &Graph, a: &Analysis, e: &mut Emitter, l: Loop) {
+        let entry = self.map[g.loops[l.idx()].entry_state.idx()];
+        for &(_, v, c) in a.moved.iter().filter(|m| m.0 == l) {
+            let x = self.map[v.idx()];
+            if x.is_none() || e.g.rep(x) != Rep::Val {
+                continue;
+            }
+            let f = e.fact(x);
+            let met = match c.want {
+                Want::Type(set) => set.contains(f.set) || !set.intersects(f.set),
+                Want::Shape(_) => f.shape != 0 || !f.set.intersects(TypeSet::TAB),
+                Want::Const(_) => false,
+            };
+            if met {
+                continue;
+            }
+            let (pc, entries) = g.entries(c.state);
+            // The site's operand by its register; an upvalue's table has none.
+            let reg = (entries.iter())
+                .find(|x| x[1] == c.v.0)
+                .map(|x| x[0] & !HOME);
+            let reg = reg.unwrap_or(BLAME_TESTED as u32);
+            let state = e.moved_state(entry, pc, &[(reg, x)]);
+            match c.want {
+                Want::Type(set) => _ = e.check_type(x, set, ExitTag::Type, state),
+                Want::Shape(rec) => e.check_shape(x, rec, state),
+                Want::Const(k) => {
+                    let k = g.inst(k);
+                    let k = e.emit(k.op, k.rep, k.aux, k.a, k.b, k.c);
+                    let same = e.cmp(Op::Cmp, Cc::Eq, x, k);
+                    let tag = ExitTag::Const as u16;
+                    e.emit(Op::Guard, Rep::None, tag, same.0, state.0, NONE);
+                }
+            }
         }
     }
 
@@ -135,6 +202,7 @@ impl Copy {
     pub(crate) fn run(&mut self, g: &Graph, a: &Analysis, e: &mut Emitter) {
         self.map.clear();
         self.map.resize(g.insts.len(), Val::NONE);
+        self.params(g, a);
         self.blocks.clear();
         self.blocks
             .extend((0..g.blocks.len()).map(|_| e.new_block()));
@@ -177,20 +245,32 @@ impl Copy {
                 let i = &g.insts[v as usize];
                 self.map[v as usize] = match i.op {
                     _ if !a.live(Val(v), i) => continue,
+                    // Set with the one made, below or above.
+                    Op::Param if self.made[v as usize] != Val(v) => continue,
                     Op::Param => {
                         let j = params;
                         params += 1;
                         self.scratch.clear();
                         (self.scratch).extend(came.iter().map(|&at| self.vals[at as usize + j]));
                         let set = a.ty[v as usize];
-                        e.param(
+                        let r = e.param(
                             rep_of(a, Val(v), i, set),
                             Some(Fact {
                                 shape: a.shape[v as usize],
                                 ..Fact::of(set)
                             }),
                             &self.scratch,
-                        )
+                        );
+                        // The block's other parameters it stands for.
+                        for q in d.start..d.end {
+                            if g.insts[q as usize].op != Op::Param {
+                                break;
+                            }
+                            if self.made[q as usize] == Val(v) {
+                                self.map[q as usize] = r;
+                            }
+                        }
+                        r
                     }
                     Op::FrameState => {
                         let (pc, entries) = g.entries(Val(v));
@@ -335,9 +415,15 @@ impl Copy {
                 .unwrap()
                 .0;
             let d = g.block(to);
+            if pred < d.nfwd as usize
+                && d.flags.contains(BlockFlags::LOOP_HEADER)
+                && a.moved.iter().any(|m| m.0 == d.lp)
+            {
+                return true;
+            }
             (d.start..d.end)
                 .take_while(|&p| g.insts[p as usize].op == Op::Param)
-                .filter(|&p| a.live(Val(p), &g.insts[p as usize]))
+                .filter(|&p| s.made[p as usize] == Val(p))
                 .any(|p| {
                     let v = s.map[g.inputs(Val(p))[pred] as usize];
                     e.g.rep(v) != rep_of(a, Val(p), &g.insts[p as usize], a.ty[p as usize])

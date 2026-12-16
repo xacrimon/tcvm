@@ -89,6 +89,29 @@ impl Inst {
 /// already.
 pub(crate) const HOME: u32 = 1 << 31;
 
+/// A frame-state entry's: no register to restore, but an operand of the
+/// site a moved check stands for, by its register there (`Graph::moved`).
+pub(crate) const BLAME: u32 = 1 << 16;
+
+/// What a check asks of a value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Want {
+    Type(types::TypeSet),
+    /// A table in the stable shape of this record (`Sites::shapes`).
+    Shape(u32),
+    /// This constant (a `KObj`).
+    Const(Val),
+}
+
+/// A check the code makes of `v` in `block`, leaving to `state`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Check {
+    pub(crate) v: Val,
+    pub(crate) want: Want,
+    pub(crate) block: Block,
+    pub(crate) state: Val,
+}
+
 bitflags::bitflags! {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) struct BlockFlags: u8 {
@@ -164,6 +187,11 @@ pub(crate) struct Graph {
     /// A high-level graph's: what is known of each parameter input at its
     /// edge (`Fact::bits`), by its place in `extra`.
     pub(crate) edge_facts: Vec<u32>,
+    /// A high-level graph's checks that a loop may make once.
+    pub(crate) checks: Vec<Check>,
+    /// The frame states of moved checks, with the pc of the site each
+    /// stands for, which its exit records at.
+    pub(crate) moved: Vec<(Val, u32)>,
     pub(crate) blocks: Vec<BlockData>,
     pub(crate) preds: Vec<Block>,
     pub(crate) loops: Vec<LoopData>,
@@ -178,6 +206,8 @@ impl Graph {
         self.facts.clear();
         self.extra.clear();
         self.edge_facts.clear();
+        self.checks.clear();
+        self.moved.clear();
         self.blocks.clear();
         self.preds.clear();
         self.loops.clear();

@@ -10,7 +10,7 @@ use super::ops::{
 };
 use super::table::{self, Key, Snap, Table};
 use super::types::{Fact, FactFlags, Rep, TypeSet};
-use super::{Block, BlockData, BlockFlags, Graph, Inst, Loop, LoopData, Val};
+use super::{Block, BlockData, BlockFlags, Check, Graph, Inst, Loop, LoopData, Val, Want};
 use crate::jit::bug;
 use crate::jit::compile::Bail;
 
@@ -1353,10 +1353,26 @@ impl Emitter {
         self.emit(Op::CallHelper, h.info().ret, h as u16, at, n, 0)
     }
 
+    /// Note that the code asks `want` of `v` here, or leaves to `fs`.
+    pub(crate) fn note(&mut self, v: Val, want: Want, fs: Val) {
+        if !self.lowered && self.bail.is_none() {
+            let (block, state) = (self.cur, fs);
+            self.g.checks.push(Check {
+                v,
+                want,
+                block,
+                state,
+            });
+        }
+    }
+
     /// Check that the `Val` is in `set`, leaving with `tag` to `fs`
     /// otherwise: its unboxed value where the set has one representation,
     /// else the value itself, now known to be in the set.
     pub(crate) fn check_type(&mut self, v: Val, set: TypeSet, tag: ExitTag, fs: Val) -> Val {
+        if tag == ExitTag::Type {
+            self.note(v, Want::Type(set), fs);
+        }
         let aux = set.bits() | (tag as u16) << TypeSet::BITS;
         let rep = set.unboxed();
         let r = self.emit(Op::CheckType, rep, aux, v.0, fs.0, 0);
@@ -1369,6 +1385,23 @@ impl Emitter {
 
     pub(crate) fn br(&mut self, c: Val, t: Block, f: Block) {
         self.emit(Op::Br, Rep::None, 0, c.0, t.0, f.0);
+    }
+
+    /// `state` for a check moved there from the site at `pc`, whose
+    /// operands `blame` gives by register.
+    pub(crate) fn moved_state(&mut self, state: Val, pc: u32, blame: &[(u32, Val)]) -> Val {
+        let i = *self.g.inst(state);
+        let (at, entries) = self.g.entries(state);
+        let mut all: Vec<(u32, Val)> = entries.iter().map(|x| (x[0], Val(x[1]))).collect();
+        all.extend(blame.iter().map(|&(r, v)| (r | super::BLAME, v)));
+        let kind = if i.aux == 0 {
+            ExitKind::Before
+        } else {
+            ExitKind::After
+        };
+        let v = self.frame_state(at, kind, Val(i.c), &all);
+        self.g.moved.push((v, pc));
+        v
     }
 
     /// The state an exit restores: `entries` are (register, value) by

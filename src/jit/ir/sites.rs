@@ -184,6 +184,8 @@ pub(crate) struct Sites {
     pub(crate) fields: Vec<FieldSite>,
     pub(crate) calls: Vec<CallSite>,
     pub(crate) shapes: Vec<ShapeRec>,
+    /// The pcs whose checks stay in their loops: a moved one fired.
+    pub(crate) stay: Vec<u32>,
     /// The shapes the emitted code names, which the region keeps alive.
     pub(crate) kept: Vec<u64>,
     /// The builder's dependencies (`build::Dep`), by index: whether emitted
@@ -199,6 +201,7 @@ impl Sites {
         self.fields.clear();
         self.calls.clear();
         self.shapes.clear();
+        self.stay.clear();
         self.kept.clear();
         self.deps_used.clear();
         self.string_arith = (0, 0);

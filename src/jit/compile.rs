@@ -288,7 +288,7 @@ pub(crate) fn compile<'gc>(
     mark!(0);
     let (analysis, low) = (&mut scratch.analysis, &mut scratch.low);
     analysis.uses(&high.g);
-    analysis.types(&high.g);
+    analysis.types(&high.g, &high.sites);
     low.reset(true);
     low.rt = high.rt;
     low.code = high.code;
@@ -403,7 +403,7 @@ pub(crate) fn compile<'gc>(
     let mut consts: Vec<u64> = Vec::new();
     let mut last: Option<(usize, usize)> = None;
     for e in &mut em.exits {
-        for s in &mut e.entries {
+        for s in e.entries.iter_mut().chain(&mut e.blame) {
             if let Loc::Const(c) = s.loc {
                 let w = e.consts[c as usize];
                 let k = consts.iter().position(|&x| x == w).unwrap_or_else(|| {
@@ -425,14 +425,22 @@ pub(crate) fn compile<'gc>(
                 at
             }
         };
-        let seen = crate::jit::exit_seen(closure.proto, e.pc);
+        let seen = crate::jit::exit_seen(closure.proto, e.site.unwrap_or(e.pc));
+        let blame = if e.site.is_some() {
+            last = None;
+            let at = snaps.len();
+            encode_snap(&mut snaps, e.kind, e.pc, &[], &e.blame);
+            at as u32
+        } else {
+            NO_BLAME
+        };
         exits.push(ExitInfo::new(
             at as u32,
             e.tag,
             seen,
-            None,
+            e.site,
             u16::MAX,
-            NO_BLAME,
+            blame,
         ));
     }
     // The calls' sites, by return address.

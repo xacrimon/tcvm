@@ -6,6 +6,7 @@
 //! parameter stays generic, carrying what its feedback speculates.
 
 pub(crate) mod cfg;
+mod invert;
 mod tables;
 
 use cfg::{Cfg, RegSet};
@@ -20,7 +21,7 @@ use crate::jit::ir::emit::Emitter;
 use crate::jit::ir::ops::{Cc, ExitKind, ExitTag, Heaps, Helper, Op};
 use crate::jit::ir::table::{self, Key};
 use crate::jit::ir::types::{Fact, FactFlags, Rep, TypeSet};
-use crate::jit::ir::{Block, BlockFlags, HOME, Loop, Pool, Val};
+use crate::jit::ir::{Block, BlockFlags, HOME, Loop, Pool, Val, Want};
 use crate::jit::ir::{arith, compare};
 
 /// The number kind a generic op takes an operand as where its fact does not
@@ -102,6 +103,10 @@ struct Builder<'a, 'gc> {
     /// first arithmetic site that saw a string.
     string_arith: Option<bool>,
     cfg: &'a Cfg,
+    /// The region's control flow: the bytecode's blocks, then the copies
+    /// and headers `invert` added; and the bytecode block each stands for.
+    flow: Vec<cfg::BcBlock>,
+    of: Vec<u32>,
     proto: Gc<'gc, Prototype<'gc>>,
     loops: Vec<RLoop>,
     /// A bytecode block's innermost loop.
@@ -140,7 +145,6 @@ pub(crate) fn build<'gc>(
     proto: Gc<'gc, Prototype<'gc>>,
     entry_pc: u32,
 ) -> (Vec<crate::env::Shape<'gc>>, Vec<Bc>, Vec<Dep<'gc>>) {
-    let nb = cfg.blocks.len();
     let root = cfg.block_of[entry_pc as usize];
     // The loops around a loop region's own have entries of their own, which
     // enter it the ordinary way: reached from here, they would enter it twice.
@@ -148,7 +152,16 @@ pub(crate) fn build<'gc>(
         .then(|| cfg.loop_of[root as usize])
         .flatten()
         .map(|l| cfg.loops[l].body.clone());
-    let (rpo, order) = cfg::rpo_of(&cfg.blocks, root, within.as_deref());
+    let mut flow = invert::Flow::new(cfg, root, within);
+    flow.invert(cfg);
+    let invert::Flow {
+        blocks: flow,
+        of,
+        within,
+        root,
+    } = flow;
+    let nb = flow.len();
+    let (rpo, order) = cfg::rpo_of(&flow, root, within.as_deref());
     let mut b = Builder {
         e,
         pool,
@@ -157,6 +170,8 @@ pub(crate) fn build<'gc>(
         deps: Vec::new(),
         string_arith: None,
         cfg,
+        flow,
+        of,
         proto,
         loops: Vec::new(),
         loop_of: vec![None; nb],
@@ -192,7 +207,19 @@ impl Builder<'_, '_> {
     /// The loops of the control flow from `root`; false where it is
     /// irreducible.
     fn find_loops(&mut self, root: u32, rpo: &[u32], order: &[usize]) -> bool {
-        let blocks = &self.cfg.blocks;
+        let blocks = std::mem::take(&mut self.flow);
+        let found = self.find_loops_in(&blocks, root, rpo, order);
+        self.flow = blocks;
+        found
+    }
+
+    fn find_loops_in(
+        &mut self,
+        blocks: &[cfg::BcBlock],
+        root: u32,
+        rpo: &[u32],
+        order: &[usize],
+    ) -> bool {
         let nb = blocks.len();
         let mut idom = vec![u32::MAX; nb];
         idom[root as usize] = root;
@@ -500,6 +527,7 @@ impl Builder<'_, '_> {
         let cell = word & crate::vm::frame::PTR_MASK;
         let state = self.state();
         let k = self.konst(f);
+        self.e.note(callee, Want::Const(k), state);
         let same = self.e.cmp(Op::Cmp, Cc::Eq, callee, k);
         self.e.emit(
             Op::Guard,
@@ -621,7 +649,7 @@ impl Builder<'_, '_> {
     }
 
     fn block(&mut self, bb: u32, root: bool, entry_pc: u32) {
-        let blk = &self.cfg.blocks[bb as usize];
+        let blk = &self.flow[bb as usize];
         let (start, end) = (if root { entry_pc } else { blk.start }, blk.end);
         let head = self.heads[bb as usize];
         // What forward edges enter is outside the loop the block heads.
@@ -671,12 +699,15 @@ impl Builder<'_, '_> {
             }
             self.state = Val::NONE;
         }
-        if self.cfg.never_ran[bb as usize] {
+        if self.cfg.never_ran[self.of[bb as usize] as usize] {
             return self.deopt(ExitTag::NeverRan);
         }
         for pc in start..end {
             (self.pc, self.state) = (pc, Val::NONE);
             let i = self.cfg.code[pc as usize];
+            if self.proto.feedback.bits(pc as usize) & fb::MOVED != 0 {
+                self.e.sites.stay.push(pc);
+            }
             self.inst(pc, i);
             if self.e.cur.is_none() || self.e.bail.is_some() {
                 return;
@@ -704,7 +735,7 @@ impl Builder<'_, '_> {
                 self.e.emit(Op::LazyExit, Rep::None, tag, after.0, 0, 0);
             }
         }
-        match self.cfg.blocks[bb as usize].succs[..] {
+        match self.flow[bb as usize].succs[..] {
             [next] => self.jump(next),
             _ => self.e.bail(Bail::Unsupported("code runs off its end")),
         }
@@ -887,8 +918,7 @@ impl Builder<'_, '_> {
     fn inst(&mut self, pc: u32, i: Instruction) {
         use Bc::*;
         let (a, b) = (i.a(), i.b());
-        let cfg = self.cfg;
-        let succs = &cfg.blocks[self.bb as usize].succs;
+        let succs = &self.flow[self.bb as usize].succs;
         // Of a branch: where it falls through and where it jumps.
         let (fall, jump) = (succs.first().copied(), succs.get(1).copied());
         let op = i.op();

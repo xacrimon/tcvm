@@ -289,7 +289,7 @@ fn exit_out(s: &Selected, out: &Output, k: usize) -> ExitOut {
     let e = &s.exits[k];
     let allocs = out.inst_allocs(&s.vcode, Inst::new(e.inst as usize));
     let mut consts = Vec::new();
-    let entries = s.entries[e.at as usize..(e.at + e.len) as usize]
+    let mut entries: Vec<SnapEntry> = s.entries[e.at as usize..(e.at + e.len) as usize]
         .iter()
         .map(|&(reg, rep, src)| {
             let loc = match src {
@@ -309,10 +309,13 @@ fn exit_out(s: &Selected, out: &Output, k: usize) -> ExitOut {
             SnapEntry { reg, rep, loc }
         })
         .collect();
+    let blame = entries.split_off((e.len - e.blame) as usize);
     ExitOut {
         pc: e.pc,
         kind: e.kind,
         tag: e.tag,
+        site: e.site,
+        blame,
         entries,
         consts,
     }

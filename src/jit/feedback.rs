@@ -41,6 +41,11 @@ pub(crate) const ARGS_SHIFT: u32 = 9;
 /// without an integer representation, `string.byte` out of range.
 pub(crate) const OTHER_RESULT: Bits = 1 << 15;
 
+/// A check of the site moved in front of its loop fired: the next compile
+/// leaves the site's checks in the loop.
+#[cfg(jit)]
+pub(crate) const MOVED: Bits = 1 << 16;
+
 #[cfg(jit)]
 pub(crate) const INT: Bits = SMALL | BIGINT;
 #[cfg(jit)]

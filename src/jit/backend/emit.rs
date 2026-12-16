@@ -24,9 +24,13 @@ pub(crate) struct Exit {
     pub(crate) pc: u32,
     pub(crate) kind: ExitKind,
     pub(crate) tag: ExitTag,
-    /// Its entries, `Selected::entries[at..at + len]`.
+    /// Its entries, `Selected::entries[at..at + len]`, the last `blame` of
+    /// them its site's operands.
     pub(crate) at: u32,
     pub(crate) len: u32,
+    pub(crate) blame: u32,
+    /// A moved check's site.
+    pub(crate) site: Option<u32>,
     /// The instruction that leaves, and how many operands are its own.
     pub(crate) inst: u32,
     pub(crate) own: u32,
@@ -93,6 +97,9 @@ pub(crate) struct ExitOut {
     pub(crate) pc: u32,
     pub(crate) kind: ExitKind,
     pub(crate) tag: ExitTag,
+    /// A moved check's site, and its operands (`ExitInfo`).
+    pub(crate) site: Option<u32>,
+    pub(crate) blame: Vec<SnapEntry>,
     pub(crate) entries: Vec<SnapEntry>,
     pub(crate) consts: Vec<u64>,
 }

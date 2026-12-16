@@ -6305,3 +6305,209 @@ fn a_constructor_knows_the_shape_it_made() {
         compiles_hot(src, false, hot, hot);
     }
 }
+
+// Step 4h: loop inversion, and checks made once on a loop's entry edge.
+
+/// A check moved to a loop's entry comes after its first test: a walk of an
+/// empty list leaves on nothing.
+#[test]
+fn a_walk_of_an_empty_list_makes_no_moved_check() {
+    let src =
+        "local function walk(h) local s = 0 while h do s = s + h.v; h = h.next end return s end
+        local function list(n) local h for i = n, 1, -1 do h = {v = i, next = h} end return h end
+        local s = 0
+        for k = 1, 400 do s = s + walk(k % 3 == 0 and list(4) or nil) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "1330");
+    for hot in [2, 50] {
+        let stats = compiles_hot(src, false, hot, hot);
+        let left = count(&stats, "jit exit Type") + count(&stats, "jit exit Shape");
+        assert_eq!(left, 0, "{stats}");
+    }
+}
+
+/// A list of one shape, then of two.
+#[test]
+fn a_list_of_two_shapes_is_walked() {
+    let src = "local function walk(h) local s = 0 while h do s = s + h.v; h = h.next end return s end
+        local function list(n, odd) local h for i = n, 1, -1 do h = odd and i % 2 == 0 and {next = h, v = i} or {v = i, next = h} end return h end
+        local s = 0
+        for k = 1, 100 do s = s + walk(list(6)) end
+        for k = 1, 100 do s = s + walk(list(6, true)) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "4200");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Nor does a loop that runs no iteration look at its receiver.
+#[test]
+fn a_loop_that_runs_no_iteration_makes_no_moved_check() {
+    let src = "local function f(o, n) local s, i = 0, 0 while i < n do s = s + o.x; i = i + 1 end return s end
+        local o = {x = 2}
+        local s = 0
+        for k = 1, 400 do if k % 2 == 0 then s = s + f(nil, 0) else s = s + f(o, 5) end end
+        return tostring(s)";
+    assert_eq!(result(src, false), "2000");
+    for hot in [2, 50] {
+        let stats = compiles_hot(src, false, hot, hot);
+        let left = count(&stats, "jit exit Type") + count(&stats, "jit exit Shape");
+        assert_eq!(left, 0, "{stats}");
+    }
+}
+
+/// A check that a first iteration may leave before stays in the loop.
+#[test]
+fn a_check_behind_a_break_stays() {
+    let src = "local function f(o, n, stop) local s = 0 for i = 1, n do s = s + 1; if i == stop then break end s = s + o.x end return s end
+        local o = {x = 2}
+        local s = 0
+        for k = 1, 400 do if k % 2 == 0 then s = s + f(nil, 5, 1) else s = s + f(o, 5, 4) end end
+        return tostring(s)";
+    assert_eq!(result(src, false), "2200");
+    for hot in [2, 50] {
+        let stats = compiles_hot(src, false, hot, hot);
+        let left = count(&stats, "jit exit Type") + count(&stats, "jit exit Shape");
+        assert_eq!(left, 0, "{stats}");
+    }
+}
+
+/// A call earlier in the first iteration moves the table into the shape
+/// its check wants: the moved one fires until a compile leaves it there.
+#[test]
+fn a_call_before_a_moved_check_may_make_it_hold() {
+    let src = "local function mk() return {x = 1} end
+        local function fix(o, i) if i == 1 and not o.y then o.y = 2 end return 0 end
+        local function f(o, n) local s = 0 for i = 1, n do s = s + fix(o, i); s = s + o.x + o.y end return s end
+        local s = 0
+        for k = 1, 300 do s = s + f(mk(), 4) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "3600");
+    for hot in [2, 50] {
+        let stats = compiles_hot(src, false, hot, hot);
+        assert!(count(&stats, "jit exit Shape") < 50, "{stats}");
+    }
+}
+
+/// A receiver neither of two loops changes.
+#[test]
+fn a_check_moves_out_of_nested_loops() {
+    let src = "local C = {} C.__index = C
+        function C:get() return self.x end
+        local function f(o, n) local s = 0 for i = 1, n do for j = 1, n do s = s + o:get() + o.x end end return s end
+        local a, b = setmetatable({x = 1}, C), setmetatable({y = 5, x = 2}, C)
+        local s = 0
+        for k = 1, 60 do s = s + f(k > 40 and b or a, 5) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "4000");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A test that calls is not copied: the checks stay behind it.
+#[test]
+fn a_loop_tested_by_a_call_keeps_its_checks() {
+    let src = "local function more(i, n) return i < n end
+        local function f(o, n) local s, i = 0, 0 while more(i, n) do s = s + o.x; i = i + 1 end return s end
+        local s = 0
+        for k = 1, 300 do s = s + (k % 2 == 0 and f(nil, 0) or f({x = 3}, 4)) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "1800");
+    for hot in [2, 50] {
+        let stats = compiles_hot(src, false, hot, hot);
+        let left = count(&stats, "jit exit Type") + count(&stats, "jit exit Shape");
+        assert_eq!(left, 0, "{stats}");
+    }
+}
+
+/// What a moved check's exit restores, for shapes, kinds and an error.
+#[test]
+fn a_moved_exit_restores_the_frame() {
+    let src = "local function f(o, p, n)
+          local a, b, c, s = 1, 2.5, 'k', 0
+          for i = 1, n do s = s + o.x + p.x; a = a + 1; b = b * 1 end
+          return a .. b .. c .. s
+        end
+        local out = {}
+        for k = 1, 200 do f({x = 1}, {x = 2}, 3) end
+        out[1] = f({x = 1}, {z = 0, x = 2}, 3)
+        out[2] = f({x = 1.5}, {x = 2}, 3)
+        out[3] = f({w = 1, x = 1}, {x = 2}, 3)
+        out[4] = tostring(pcall(f, 7, {x = 1}, 3))
+        out[5] = f(7, {x = 1}, 0)
+        return table.concat(out, ' ')";
+    assert_eq!(result(src, false), "42.5k9 42.5k10.5 42.5k9 false 12.5k0");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Two loop parameters that trade places each iteration.
+#[test]
+fn two_swapped_receivers_are_checked_on_entry() {
+    let src = "local function mk(n) local h for i = 1, n do h = {v = i, next = h} end return h end
+        local function f(a, b, n) local s = 0 for i = 1, n do s = s + a.v * 2 - b.v; a, b = b, a end return s end
+        local s = 0
+        for k = 1, 200 do s = s + f(mk(2), mk(3), 7) end
+        s = s + f(mk(2), {v = 9}, 7)
+        return tostring(s)";
+    assert_eq!(result(src, false), "3228");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// An invariant native callee is compared once.
+#[test]
+fn a_moved_callee_check_follows_the_callee() {
+    let src =
+        "local function f(g, n) local s = 0 for i = 1, n do s = s + g(i + 0.5) end return s end
+        local s = 0
+        for k = 1, 200 do s = s + f(math.floor, 4) end
+        for k = 1, 200 do s = s + f(k % 2 == 0 and math.ceil or math.floor, 4) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "4400");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Tests copied in front of loops that begin with another loop, have two
+/// back edges, or run no iteration.
+#[test]
+fn inverted_and_nested_loops_agree() {
+    let src = "local function a(n) local s = 0 for i = 1, n do while s % 5 ~= 0 do s = s + 1 end s = s + i end return s end
+        local function b(n) local s, i = 0, 0 while i < n do local j = 0 while j < 3 do s = s + j; j = j + 1 end i = i + 1 end return s end
+        local function c(n) local s = 0 for i = 1, n do for j = 1, 3 do repeat s = s + 1 until s % 3 == 0 end end return s end
+        local function d(n) local s, i = 0, 0 while true do i = i + 1 if i > n then break end if i % 2 == 0 then goto cont end s = s + i ::cont:: end return s end
+        local function e(n) local s, i = 0, 0 while i < n do repeat s = s + 1 until s % 7 == 0 i = i + 1 end return s end
+        local s = 0
+        for k = 0, 60 do s = s + a(k) + b(k) + c(k) + d(k) + e(k) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "95160");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A walked node's `next` may hold a table of another shape: the walk's
+/// check stays in the loop.
+#[test]
+fn a_back_edge_of_another_shape_keeps_the_check() {
+    let src =
+        "local function walk(h) local s = 0 while h do s = s + h.v; h = h.next end return s end
+        local keep = {v = 1, next = {pad = 0, v = 5}}
+        local function list(n) local h for i = n, 1, -1 do h = {v = i, next = h} end return h end
+        local s = 0
+        for k = 1, 200 do s = s + walk(list(5)) end
+        local l = list(3)
+        l.next.next.next = {next = nil, w = 7, v = 100}
+        s = s + walk(l) + walk(keep)
+        return tostring(s)";
+    assert_eq!(result(src, false), "3112");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}

@@ -16,7 +16,7 @@ use crate::jit::compile::Bail;
 use crate::jit::ir::fields::Field;
 use crate::jit::ir::ops::{Cc, ExitKind, ExitTag, Heaps, Helper, Op};
 use crate::jit::ir::types::Rep;
-use crate::jit::ir::{Block, BlockFlags, Graph, HOME, Pool, Val};
+use crate::jit::ir::{BLAME, Block, BlockFlags, Graph, HOME, Pool, Val};
 use crate::jit::region::SRep;
 
 const NONE: u32 = u32::MAX;
@@ -268,7 +268,7 @@ impl Sel<'_> {
         let at = self.out.entries.len() as u32;
         let first = self.out.vcode.pool.len() as u32;
         for &[r, v] in entries {
-            if r & HOME != 0 {
+            if r & HOME != 0 && r & BLAME == 0 {
                 continue;
             }
             let (v, i) = (Val(v), g.inst(Val(v)));
@@ -314,6 +314,8 @@ impl Sel<'_> {
             tag: ExitTag::of(tag),
             at,
             len: self.out.entries.len() as u32 - at,
+            blame: entries.iter().filter(|x| x[0] & BLAME != 0).count() as u32,
+            site: g.moved.iter().find(|m| m.0 == fs).map(|m| m.1),
             inst: 0,
             own: 0,
         });

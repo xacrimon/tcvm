@@ -1908,7 +1908,7 @@ mod arithmetic {
             let e = t.e();
             let mut a = Analysis::default();
             a.uses(&e.g);
-            a.types(&e.g);
+            a.types(&e.g, &e.sites);
             assert_eq!(a.ty[sum.idx()], want, "{seen}");
             assert_eq!(a.wide.contains(&sum), rep == Rep::I64);
             let mut low = Emitter::default();

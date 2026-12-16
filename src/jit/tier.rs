@@ -756,6 +756,11 @@ fn on_exit<'gc>(
                 crate::jit::feedback::KIND_EXIT
             } else {
                 0
+            }
+            | if e.site().is_some() {
+                crate::jit::feedback::MOVED
+            } else {
+                0
             };
         record_site(proto, at, ops, extra);
         if e.tag == ExitTag::Shape {

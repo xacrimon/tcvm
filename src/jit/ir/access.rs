@@ -10,7 +10,7 @@ use super::fields::Field;
 use super::ops::{Cc, ExitTag, HELPER_FAIL_VAL, Helper, Op};
 use super::sites::{Case, FieldSite, Form, Found, SlotType, Walk};
 use super::types::{Fact, Rep, TypeSet};
-use super::{Inst, Val};
+use super::{Inst, Val, Want};
 use crate::env::MetamethodBits;
 use crate::env::shape::Kind;
 use crate::env::table::SlotLoc;
@@ -265,6 +265,7 @@ impl Emitter {
         let shape = if n == 1 && stable && !self.shape_known(t) {
             // The load stands for any later one of this table.
             self.sites.use_shape(lone);
+            self.note(recv, Want::Shape(lone), state);
             self.load(Field::StableShape, t, 0)
         } else {
             self.load(Field::Shape, t, 0)
@@ -307,6 +308,21 @@ impl Emitter {
             self.arm(miss);
         }
         bug!("a field site without a last case")
+    }
+
+    /// Leave to `fs` unless `recv` is a table in the stable shape of
+    /// record `rec`.
+    pub(super) fn check_shape(&mut self, recv: Val, rec: u32, fs: Val) {
+        let t = self.check_type(recv, TypeSet::TAB, ExitTag::Type, fs);
+        self.sites.use_shape(rec);
+        let word = self.sites.shapes[rec as usize].word;
+        self.sites.keep(word);
+        let shape = self.load(Field::StableShape, t, 0);
+        let want = self.k64(Rep::Ptr, word);
+        let same = self.cmp(Op::Cmp, Cc::Eq, shape, want);
+        let tag = ExitTag::Shape as u16;
+        self.emit(Op::Guard, Rep::Ptr, tag, same.0, fs.0, t.0);
+        self.in_shape(recv, rec);
     }
 
     /// `v` is a table in the shape of record `rec` from here on, where the
