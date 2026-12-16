@@ -38,6 +38,9 @@ pub(crate) enum Found {
     /// A volatile class or holder, at the first level: the holder's slot,
     /// under run-time compares of the class's `__index` and its shape.
     Live,
+    /// A volatile class whose `__index` was nil, at the first level: nil
+    /// under a run-time compare of the class's `__index`.
+    LiveNil,
     /// Past what may be assumed: the helper.
     Helper,
 }

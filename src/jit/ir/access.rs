@@ -205,11 +205,6 @@ impl Emitter {
         let get = v.is_none();
         let site = *site;
         let n = site.n as usize;
-        if site.pinned && !self.fact(recv).set.intersects(TypeSet::TAB) {
-            let tag = ExitTag::Type as u16;
-            self.emit(Op::Deopt, Rep::None, tag, state.0, 0, 0);
-            return Val::NONE;
-        }
         let t = self.check_type(recv, TypeSet::TAB, ExitTag::Type, state);
         let shape = self.load(Field::Shape, t, 0);
         let mut on = None;
@@ -384,6 +379,19 @@ impl Emitter {
                     }
                 }
                 self.join(on).map_or(Val::NONE, |[r]| r)
+            }
+            Found::LiveNil => {
+                let class = self.k64(Rep::Ptr, w.class);
+                let index = self.load(Field::ClassIndex, class, 0);
+                let nil = self.k64(Rep::Val, NIL);
+                let other = self.cmp(Op::Cmp, Cc::Ne, index, nil);
+                let mut on = self.new_join::<1>();
+                let slow = self.fork_or_leave(other, true, &mut on, [nil]);
+                if self.arm(slow) {
+                    let r = self.field_helped(site, recv, Val::NONE, state);
+                    self.leave(&mut on, [r]);
+                }
+                self.join(on).map_or(nil, |[r]| r)
             }
             Found::Helper | Found::None => self.field_helped(site, recv, Val::NONE, state),
         }

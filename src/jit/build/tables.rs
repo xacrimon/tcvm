@@ -262,11 +262,11 @@ impl<'gc> Builder<'_, 'gc> {
         let at = self.deps.len();
         let mut w = Walk::NONE;
         w.found = self.walk_levels(class, key, &mut w);
-        if string && w.found == Found::Live {
+        if string && matches!(w.found, Found::Live | Found::LiveNil) {
             w.found = Found::Helper;
         }
-        // The helper reads what it finds; the run-time form compares it.
-        if matches!(w.found, Found::Helper | Found::Live) {
+        // The helper reads what it finds; the run-time forms compare it.
+        if matches!(w.found, Found::Helper | Found::Live | Found::LiveNil) {
             self.deps.truncate(at);
             self.e.sites.deps_used.truncate(at);
         }
@@ -292,7 +292,11 @@ impl<'gc> Builder<'_, 'gc> {
                 self.depend(Dep::Class(class, MetamethodBits::INDEX));
             }
             let index = class.mm(MetamethodBits::INDEX);
-            if index.is_nil() && !volatile {
+            if index.is_nil() {
+                if volatile {
+                    w.class = class.as_word();
+                    return Found::LiveNil;
+                }
                 return Found::Nil;
             }
             // A function's call is step 5's.

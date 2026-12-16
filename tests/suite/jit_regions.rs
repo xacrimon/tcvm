@@ -5932,6 +5932,28 @@ fn a_volatile_holder_is_read_behind_compares() {
     invalidates(src, "161960", 1);
 }
 
+/// A volatile class whose `__index` is nil reads an absent key as nil
+/// behind a compare of its `__index`; once it has one, the compare's cold
+/// arm finds the field.
+#[test]
+fn a_volatile_class_without_index_reads_nil_behind_a_compare() {
+    let src = "local mt = {__tostring = function() return 'o' end}
+        local o = setmetatable({}, mt)
+        local function f1() local n = 0 for i = 1, 50 do if o.opt == nil then n = n + 1 end end return n end
+        local a = f1()
+        mt.__index = {opt = 1}
+        mt.__index = nil
+        local function step(i) if i == 200 then mt.__index = {opt = 5} end end
+        local function f2()
+          local n = 0
+          for i = 1, 300 do step(i); n = n + (o.opt or 1) end
+          return n
+        end
+        return a .. ' ' .. f2()";
+    assert_eq!(result(src, false), "50 704");
+    compiles_hot(src, false, 2, 2);
+}
+
 /// A key no level holds is nil; a chain past the walk's depth takes the
 /// helper; a cycle raises as the interpreter does.
 #[test]
