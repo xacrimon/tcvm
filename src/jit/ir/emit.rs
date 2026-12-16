@@ -361,6 +361,7 @@ impl Emitter {
                 Fact::from_bits(w)
             };
             joined = Some(joined.map_or(f, |j| j.join(f)));
+            self.edge_fact(self.g.extra.len() + k, f);
         }
         let at = self.g.extra.len();
         self.g.extra.extend(inputs.iter().map(|v| v.0));
@@ -387,11 +388,22 @@ impl Emitter {
     /// A parameter's input from late predecessor `k`: written once.
     pub(crate) fn set_input(&mut self, param: Val, k: usize, v: Val) {
         let i = *self.g.inst(param);
+        self.edge_fact(i.a as usize + k, self.fact(v));
         let slot = &mut self.g.extra[i.a as usize + k];
         if i.op != Op::Param || *slot != NONE || self.g.insts[v.idx()].rep != i.rep {
             bug!("input {k} of {param:?} set twice or to another representation");
         }
         *slot = v.0;
+    }
+
+    /// Note what is known of a parameter's input at its edge, for the
+    /// analysis of the high-level graph.
+    fn edge_fact(&mut self, at: usize, f: Fact) {
+        if !self.lowered {
+            let facts = &mut self.g.edge_facts;
+            facts.resize(facts.len().max(at + 1), NONE);
+            facts[at] = f.bits();
+        }
     }
 
     fn edge(&mut self, to: Block) {
@@ -424,6 +436,16 @@ impl Emitter {
         }
     }
 
+    /// `v` has `fact` by its definition, if it is an instruction appended
+    /// since the graph held `at`: an older one's uses may stand where the
+    /// fact does not hold yet.
+    pub(super) fn define(&mut self, v: Val, at: usize, fact: Fact) {
+        if v.idx() >= at && self.bail.is_none() {
+            let f = &mut self.g.facts[v.idx()];
+            *f = f.meet(fact);
+        }
+    }
+
     /// The `B1` `c` is `truth` from here on, and with it what it tested;
     /// `branch` where an edge of a branch on it says so, which is then what
     /// types the tested value (`typed`).
@@ -438,9 +460,15 @@ impl Emitter {
             Fact {
                 set: TypeSet::ANY,
                 flags: flag,
+                shape: 0,
             },
         );
         let i = *self.g.inst(c);
+        if i.op == Op::Truthy {
+            let no = TypeSet::FALSY;
+            let set = if truth { !no } else { no };
+            self.refine(Val(i.a), Fact::of(set));
+        }
         if i.op == Op::IsType {
             let set = TypeSet::from_bits_retain(i.aux);
             let set = if truth { set } else { !set };
@@ -866,6 +894,8 @@ impl Emitter {
         // representation.
         let held = matches!(i.rep, Rep::Val | Rep::Ptr);
         let mut f = match i.op.info().fact {
+            // What its record says of every value it may give.
+            _ if i.op == Op::GetField => self.sites.fields[i.aux as usize].result,
             FactOf::Rep => by_rep,
             _ if !held => by_rep,
             FactOf::Set(set) => Fact::of(set),

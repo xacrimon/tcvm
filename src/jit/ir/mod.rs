@@ -161,6 +161,9 @@ pub(crate) struct Graph {
     /// Operand runs of the ops with more than three: parameter inputs and
     /// frame-state entries.
     pub(crate) extra: Vec<u32>,
+    /// A high-level graph's: what is known of each parameter input at its
+    /// edge (`Fact::bits`), by its place in `extra`.
+    pub(crate) edge_facts: Vec<u32>,
     pub(crate) blocks: Vec<BlockData>,
     pub(crate) preds: Vec<Block>,
     pub(crate) loops: Vec<LoopData>,
@@ -174,6 +177,7 @@ impl Graph {
         self.insts.clear();
         self.facts.clear();
         self.extra.clear();
+        self.edge_facts.clear();
         self.blocks.clear();
         self.preds.clear();
         self.loops.clear();

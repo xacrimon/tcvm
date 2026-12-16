@@ -4,7 +4,7 @@
 
 use super::access::ARRAY;
 use super::ops::{Flags, Op};
-use super::types::{Rep, TypeSet};
+use super::types::{Fact, Rep, TypeSet};
 use super::{Block, BlockFlags, Graph, Inst, Val};
 use super::{arith, compare};
 use crate::jit::build::Spec;
@@ -18,6 +18,8 @@ pub(crate) struct Analysis {
     /// High-level graphs: the type set each value has once the loops'
     /// parameters are resolved.
     pub(crate) ty: Vec<TypeSet>,
+    /// And the shape its tables are in (`Fact::shape`).
+    pub(crate) shape: Vec<u8>,
     /// The loop parameters that get their type from a check on the loop's
     /// entry edge.
     pub(crate) guarded: Vec<Val>,
@@ -89,6 +91,66 @@ impl Analysis {
                 let r = g.run(i.a, i.b);
                 super::forloop::kind_of(by(r[0]), by(r[2]), speculated)
             }
+        }
+    }
+
+    /// What input `k` of parameter `i`, the value `x`, is known to be at its
+    /// edge. Only a table's type is taken from there: a number's decides a
+    /// representation, which the copy converts to by the value's own.
+    fn input(&self, g: &Graph, i: &Inst, k: usize, x: u32) -> Fact {
+        let own = Fact::of(self.ty[x as usize]);
+        match g.edge_facts.get(i.a as usize + k) {
+            Some(&w) if w != u32::MAX => {
+                let at = Fact::from_bits(w);
+                let set = own.set & at.set;
+                let set = if TypeSet::TAB.contains(set) {
+                    set
+                } else {
+                    own.set
+                };
+                Fact {
+                    set,
+                    shape: at.shape,
+                    ..own
+                }
+            }
+            _ => own,
+        }
+    }
+
+    /// The shapes of unresolved parameters, their types known: what every
+    /// input that may be a table agrees on, from unseen down to none.
+    fn shapes(&mut self, g: &Graph) {
+        const UNSEEN: u8 = u8::MAX;
+        let open = |v: usize| g.insts[v].op == Op::Param && g.facts[v].pending();
+        let n = g.insts.len();
+        self.shape.clear();
+        (self.shape).extend((0..n).map(|v| if open(v) { UNSEEN } else { g.facts[v].shape }));
+        let mut changed = true;
+        while std::mem::take(&mut changed) {
+            for v in (0..n).filter(|&v| open(v)) {
+                let i = &g.insts[v];
+                let mut all = UNSEEN;
+                for (k, &x) in g.inputs(Val(v as u32)).iter().enumerate() {
+                    if x == u32::MAX {
+                        continue;
+                    }
+                    let f = self.input(g, i, k, x);
+                    let s = match f.shape {
+                        0 => self.shape[x as usize],
+                        s => s,
+                    };
+                    if s == UNSEEN || !f.set.intersects(TypeSet::TAB) {
+                        continue;
+                    }
+                    all = if all == UNSEEN || all == s { s } else { 0 };
+                }
+                changed |= self.shape[v] != all;
+                self.shape[v] = all;
+            }
+        }
+        for s in self.shape.iter_mut().filter(|s| **s == UNSEEN) {
+            *s = 0;
         }
     }
 
@@ -294,8 +356,11 @@ impl Analysis {
                     self.ty[v] = match i.op {
                         Op::Param if pending(v) && demand[v] != TypeSet::ANY => demand[v],
                         Op::Param if i.rep == Rep::Val => (g.inputs(Val(v as u32)).iter())
-                            .filter(|&&x| x != u32::MAX)
-                            .fold(TypeSet::empty(), |s, &x| s | self.ty[x as usize]),
+                            .enumerate()
+                            .filter(|&(_, &x)| x != u32::MAX)
+                            .fold(TypeSet::empty(), |s, (k, &x)| {
+                                s | self.input(g, i, k, x).set
+                            }),
                         Op::Arith if g.facts[v].pending() => {
                             arith::result(i.aux, self.ty[i.a as usize], Some(self.ty[i.b as usize]))
                         }
@@ -445,5 +510,6 @@ impl Analysis {
                 }
             }
         }
+        self.shapes(g);
     }
 }

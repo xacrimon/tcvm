@@ -3,6 +3,8 @@
 //! the feedback and the heap. One table per compile, lent to the emitter
 //! that runs.
 
+use super::types::{Fact, TypeSet};
+use crate::env::MetamethodBits;
 use crate::env::shape::Kind;
 use crate::env::table::SlotLoc;
 use crate::jit::feedback::MAX_SHAPES;
@@ -45,6 +47,50 @@ pub(crate) enum Found {
     Helper,
 }
 
+/// The metamethods a compile may assume a class lacks, in the order of a
+/// shape record's dependencies on it.
+pub(crate) const ASSUMED: [MetamethodBits; 4] = [
+    MetamethodBits::INDEX,
+    MetamethodBits::NEWINDEX,
+    MetamethodBits::LEN,
+    MetamethodBits::EQ,
+];
+
+/// The most shapes facts can name.
+const MAX_FACTS: usize = 254;
+
+/// What the builder read of a shape.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShapeRec {
+    pub(crate) word: u64,
+    /// No table ever left it.
+    pub(crate) stable: bool,
+    /// Its class's word, 0 for none.
+    pub(crate) class: u64,
+    /// The class's metamethods are read at run time.
+    pub(crate) volatile: bool,
+    /// The metamethods the class has.
+    pub(crate) has: MetamethodBits,
+    /// The index of its dependency on staying stable, which those on the
+    /// class lacking each of `ASSUMED` follow.
+    pub(crate) dep: u32,
+}
+
+/// What a slot's kind says of a value loaded from it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlotType {
+    pub(crate) fact: Fact,
+    /// The dependency on the kind staying; `u32::MAX` where it says nothing.
+    pub(crate) dep: u32,
+}
+
+impl SlotType {
+    pub(crate) const ANY: SlotType = SlotType {
+        fact: Fact::ANY,
+        dep: u32::MAX,
+    };
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Walk {
     pub(crate) found: Found,
@@ -58,6 +104,8 @@ pub(crate) struct Walk {
     pub(crate) class: u64,
     pub(crate) holder_shape: u64,
     pub(crate) loc: SlotLoc,
+    /// The holder's slot's.
+    pub(crate) ty: SlotType,
     /// The dependencies it rests on: `Sites::deps_used`'s range.
     pub(crate) deps: (u32, u32),
 }
@@ -71,14 +119,16 @@ impl Walk {
         class: 0,
         holder_shape: 0,
         loc: SlotLoc::from_raw(0),
+        ty: SlotType::ANY,
         deps: (0, 0),
     };
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Case {
-    /// The shape, as a table's shape word.
+    /// The shape, as a table's shape word, and its record.
     pub(crate) shape: u64,
+    pub(crate) rec: u32,
     pub(crate) form: Form,
     /// Whether the shape has a class: its metamethod bits are read where a
     /// nil lets a metamethod answer.
@@ -89,8 +139,11 @@ pub(crate) struct Case {
     /// time: a kind only widens and a tracked shape only goes away.
     pub(crate) kind: Kind,
     pub(crate) expect: u64,
-    /// A transition's new shape.
+    /// A load's slot's.
+    pub(crate) ty: SlotType,
+    /// A transition's new shape, and its record.
     pub(crate) to: u64,
+    pub(crate) to_rec: u32,
     /// `Inherit`'s.
     pub(crate) walk: Walk,
 }
@@ -110,6 +163,8 @@ pub(crate) struct FieldSite {
     /// a receiver the record does not cover leaves rather than take the
     /// helper, which could answer otherwise.
     pub(crate) pinned: bool,
+    /// What every value a load gives is, where no case may take the helper.
+    pub(crate) result: Fact,
 }
 
 /// A call (`Op::Call`): the header's slot, the bytecode's argument and
@@ -128,6 +183,7 @@ pub(crate) struct CallSite {
 pub(crate) struct Sites {
     pub(crate) fields: Vec<FieldSite>,
     pub(crate) calls: Vec<CallSite>,
+    pub(crate) shapes: Vec<ShapeRec>,
     /// The shapes the emitted code names, which the region keeps alive.
     pub(crate) kept: Vec<u64>,
     /// The builder's dependencies (`build::Dep`), by index: whether emitted
@@ -142,6 +198,7 @@ impl Sites {
     pub(crate) fn clear(&mut self) {
         self.fields.clear();
         self.calls.clear();
+        self.shapes.clear();
         self.kept.clear();
         self.deps_used.clear();
         self.string_arith = (0, 0);
@@ -152,6 +209,73 @@ impl Sites {
         for u in &mut self.deps_used[at as usize..(at + n) as usize] {
             *u = true;
         }
+    }
+
+    /// The fact that a table is in the shape of record `rec`: none for one
+    /// that is not stable, or past what a fact can name.
+    pub(crate) fn shape_fact(&self, rec: u32) -> u8 {
+        if self.shapes[rec as usize].stable && (rec as usize) < MAX_FACTS {
+            rec as u8 + 1
+        } else {
+            0
+        }
+    }
+
+    /// Note that emitted code rests on the tables of record `rec`'s shape
+    /// staying in it.
+    pub(crate) fn use_shape(&mut self, rec: u32) {
+        let at = self.shapes[rec as usize].dep;
+        self.use_deps((at, 1));
+    }
+
+    /// Whether tables of record `rec`'s shape have no metamethod `bit`, on a
+    /// dependency where a class says so.
+    pub(crate) fn lacks(&mut self, rec: u32, bit: MetamethodBits) -> bool {
+        let s = self.shapes[rec as usize];
+        if s.class == 0 {
+            return true;
+        }
+        if s.volatile || s.has.intersects(bit) {
+            return false;
+        }
+        let k = (ASSUMED.iter().position(|&b| b == bit))
+            .unwrap_or_else(|| crate::jit::bug!("{bit:?} is not assumed"));
+        self.use_deps((s.dep + 1 + k as u32, 1));
+        true
+    }
+
+    /// What a load by `site` gives on every path but its exits: `ANY` where
+    /// one may take the helper.
+    pub(crate) fn result(&self, site: &FieldSite) -> Fact {
+        let nil = Fact::of(TypeSet::NIL);
+        // A nil there asks the class's `__index`.
+        let walked = |t: SlotType| {
+            if t.fact.set.intersects(TypeSet::NIL) {
+                Fact::ANY
+            } else {
+                t.fact
+            }
+        };
+        let of = |w: &Walk| match w.found {
+            Found::Nil => nil,
+            Found::Const => Fact::of(TypeSet::from_bits_retain(w.set)),
+            Found::Slot => walked(w.ty),
+            Found::None | Found::Live | Found::LiveNil | Found::Helper => Fact::ANY,
+        };
+        let cases = site.cases[..site.n as usize].iter().map(|c| match c.form {
+            Form::Own => {
+                let s = self.shapes[c.rec as usize];
+                let plain = s.class == 0 || !s.volatile && !s.has.contains(MetamethodBits::INDEX);
+                if plain { c.ty.fact } else { walked(c.ty) }
+            }
+            Form::Absent if !c.classed => nil,
+            Form::Inherit => of(&c.walk),
+            Form::Absent | Form::Helper | Form::Transition => Fact::ANY,
+        });
+        let string = (site.string.found != Found::None).then(|| of(&site.string));
+        (cases.chain(string))
+            .reduce(Fact::join)
+            .unwrap_or(Fact::ANY)
     }
 
     /// Whether emitted code rests on any dependency: nothing can

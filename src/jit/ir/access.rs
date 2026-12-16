@@ -8,8 +8,8 @@
 use super::emit::Emitter;
 use super::fields::Field;
 use super::ops::{Cc, ExitTag, HELPER_FAIL_VAL, Helper, Op};
-use super::sites::{Case, FieldSite, Form, Found, Walk};
-use super::types::{Rep, TypeSet};
+use super::sites::{Case, FieldSite, Form, Found, SlotType, Walk};
+use super::types::{Fact, Rep, TypeSet};
 use super::{Inst, Val};
 use crate::env::MetamethodBits;
 use crate::env::shape::Kind;
@@ -63,9 +63,43 @@ impl Emitter {
         r
     }
 
-    /// Leave with `tag` if the class of table `t` has a metamethod of
-    /// `bits` now: a table without a class has none.
-    pub(crate) fn no_mm(&mut self, t: Val, bits: MetamethodBits, tag: ExitTag, state: Val) {
+    /// The record of the shape `v`, a table here, is known to be in, which
+    /// the caller's code then rests on.
+    pub(crate) fn shape_of(&mut self, v: Val) -> Option<u32> {
+        let rec = u32::from(self.fact(v).shape).checked_sub(1)?;
+        self.sites.use_shape(rec);
+        Some(rec)
+    }
+
+    /// Leave with `tag` if the class of table `t`, in the shape of record
+    /// `rec` where that is known, has metamethod `bits` now: a table
+    /// without a class has none.
+    pub(crate) fn no_mm(
+        &mut self,
+        t: Val,
+        rec: Option<u32>,
+        bits: MetamethodBits,
+        tag: ExitTag,
+        state: Val,
+    ) {
+        let lacks = |e: &mut Self, class: Val| {
+            let have = e.load(Field::ClassBits, class, 0);
+            let mask = e.k32(Rep::I32, bits.bits());
+            let hit = e.op2(Op::And, Rep::I32, have, mask);
+            let zero = e.k32(Rep::I32, 0);
+            let none = e.cmp(Op::Cmp, Cc::Eq, hit, zero);
+            e.emit(Op::Guard, Rep::None, tag as u16, none.0, state.0, u32::MAX);
+        };
+        if let Some(r) = rec {
+            if !self.sites.lacks(r, bits) {
+                // The shape keeps its class, and the region the shape.
+                let s = self.sites.shapes[r as usize];
+                self.sites.keep(s.word);
+                let class = self.k64(Rep::Ptr, s.class);
+                lacks(self, class);
+            }
+            return;
+        }
         let shape = self.load(Field::Shape, t, 0);
         let class = self.load(Field::ShapeClass, shape, 0);
         let zero = self.k64(Rep::I64, 0);
@@ -73,12 +107,7 @@ impl Emitter {
         self.unless(classed, |e| {
             // The class is one only in this arm.
             let class = e.proved(classed, true, class, TypeSet::ANY);
-            let have = e.load(Field::ClassBits, class, 0);
-            let mask = e.k32(Rep::I32, bits.bits());
-            let hit = e.op2(Op::And, Rep::I32, have, mask);
-            let zero = e.k32(Rep::I32, 0);
-            let none = e.cmp(Op::Cmp, Cc::Eq, hit, zero);
-            e.emit(Op::Guard, Rep::None, tag as u16, none.0, state.0, u32::MAX);
+            lacks(e, class);
         });
     }
 
@@ -88,13 +117,17 @@ impl Emitter {
     pub(crate) fn nil_guard(
         &mut self,
         t: Val,
+        rec: Option<u32>,
         v: Val,
         bit: MetamethodBits,
         tag: ExitTag,
         state: Val,
     ) {
+        if rec.is_some_and(|r| self.sites.lacks(r, bit)) {
+            return;
+        }
         let nil = self.is_nil(v);
-        self.unless(nil, |e| e.no_mm(t, bit, tag, state));
+        self.unless(nil, |e| e.no_mm(t, rec, bit, tag, state));
     }
 
     /// `recv[key] = v`, generic.
@@ -138,12 +171,20 @@ impl Emitter {
         let item = Field::Item as u16;
         // A nil is the answer, and a store over one plain, only where no
         // metamethod may fire.
+        let rec = self.shape_of(recv);
         let old = self.emit(Op::LoadIdx, Rep::Val, item, arr.0, at.0, u32::MAX);
         if get {
-            self.nil_guard(t, old, MetamethodBits::INDEX, ExitTag::Bounds, state);
+            self.nil_guard(t, rec, old, MetamethodBits::INDEX, ExitTag::Bounds, state);
             return old;
         }
-        self.nil_guard(t, old, MetamethodBits::NEWINDEX, ExitTag::Bounds, state);
+        self.nil_guard(
+            t,
+            rec,
+            old,
+            MetamethodBits::NEWINDEX,
+            ExitTag::Bounds,
+            state,
+        );
         self.barrier(t, v);
         self.emit(Op::StoreIdx, Rep::None, item, arr.0, at.0, v.0);
         Val::NONE
@@ -168,7 +209,8 @@ impl Emitter {
         let tabs = site.n > 0 && set.intersects(TypeSet::TAB);
         let strs = get && site.string.found != Found::None && set.intersects(TypeSet::STR);
         match (tabs, strs) {
-            (false, false) if site.pinned => {
+            // Nor may it give what the load was said not to (`FieldSite::result`).
+            (false, false) if site.pinned || get && site.result != Fact::ANY => {
                 let tag = ExitTag::Type as u16;
                 self.emit(Op::Deopt, Rep::None, tag, state.0, 0, 0);
                 Val::NONE
@@ -206,7 +248,27 @@ impl Emitter {
         let site = *site;
         let n = site.n as usize;
         let t = self.check_type(recv, TypeSet::TAB, ExitTag::Type, state);
-        let shape = self.load(Field::Shape, t, 0);
+        // Known in a stable shape: its case, or what the last case's guard
+        // would do.
+        if let Some(rec) = self.shape_of(recv) {
+            let word = self.sites.shapes[rec as usize].word;
+            if let Some(case) = site.cases[..n].iter().find(|c| c.shape == word) {
+                let r = self.field_case(&site, case, recv, t, t, v, state);
+                return if get { r } else { Val::NONE };
+            }
+            let tag = ExitTag::Shape as u16;
+            self.emit(Op::Deopt, Rep::None, tag, state.0, 0, 0);
+            return Val::NONE;
+        }
+        let lone = site.cases[0].rec;
+        let stable = self.sites.shape_fact(lone) != 0;
+        let shape = if n == 1 && stable && !self.shape_known(t) {
+            // The load stands for any later one of this table.
+            self.sites.use_shape(lone);
+            self.load(Field::StableShape, t, 0)
+        } else {
+            self.load(Field::Shape, t, 0)
+        };
         let mut on = None;
         for (k, case) in site.cases[..n].iter().enumerate() {
             let want = self.k64(Rep::Ptr, case.shape);
@@ -221,6 +283,7 @@ impl Emitter {
                 // Known already, this is the guard that made it so.
                 let tag = ExitTag::Shape as u16;
                 let base = self.emit(Op::Guard, Rep::Ptr, tag, same.0, state.0, t.0);
+                self.in_shape(recv, case.rec);
                 let r = self.field_case(&site, case, recv, t, base, v, state);
                 let Some(mut on) = on else {
                     return r;
@@ -237,12 +300,37 @@ impl Emitter {
             if self.arm(hit) {
                 // The slots are this shape's only in this arm.
                 let base = self.proved(same, true, t, TypeSet::ANY);
+                self.in_shape(recv, case.rec);
                 let r = self.field_case(&site, case, recv, t, base, v, state);
                 self.leave(on.as_mut().unwrap(), [r]);
             }
             self.arm(miss);
         }
         bug!("a field site without a last case")
+    }
+
+    /// `v` is a table in the shape of record `rec` from here on, where the
+    /// shape is stable.
+    fn in_shape(&mut self, v: Val, rec: u32) {
+        let shape = self.sites.shape_fact(rec);
+        if shape != 0 {
+            let f = Fact { shape, ..Fact::ANY };
+            self.refine(v, f);
+        }
+    }
+
+    /// Whether the shape word of table `t` is a known constant here: a
+    /// store left it.
+    fn shape_known(&self, t: Val) -> bool {
+        let load = Inst {
+            op: Op::Load,
+            rep: Rep::Ptr,
+            aux: Field::Shape as u16,
+            a: t.0,
+            b: u32::MAX,
+            c: 0,
+        };
+        self.number(&load).is_ok_and(|v| self.ki(v).is_some())
     }
 
     /// One case's access through `base`, the table as its shape test left
@@ -260,10 +348,12 @@ impl Emitter {
     ) -> Val {
         if v.is_none() {
             return match case.form {
-                Form::Own if !case.classed => self.slot_load(base, case.loc),
+                // A nil is the answer only where no `__index` gives one.
+                Form::Own if self.sites.lacks(case.rec, MetamethodBits::INDEX) => {
+                    self.slot_load(base, case.loc, &case.ty)
+                }
                 Form::Own => {
-                    // A nil is the answer only where no `__index` gives one.
-                    let x = self.slot_load(base, case.loc);
+                    let x = self.slot_load(base, case.loc, &case.ty);
                     let nil = self.is_nil(x);
                     let mut on = self.new_join::<1>();
                     let walk = self.fork_or_leave(nil, true, &mut on, [x]);
@@ -284,17 +374,17 @@ impl Emitter {
                 self.kind_test(v, case, state);
                 let (b, f, k) = self.slot(base, case.loc);
                 // `__newindex` fires only on a nil slot.
-                if case.classed {
+                if !self.sites.lacks(case.rec, MetamethodBits::NEWINDEX) {
                     let old = self.load(f, b, k);
-                    self.nil_guard(t, old, MetamethodBits::NEWINDEX, ExitTag::Mm, state);
+                    let (rec, bit) = (Some(case.rec), MetamethodBits::NEWINDEX);
+                    self.nil_guard(t, rec, old, bit, ExitTag::Mm, state);
                 }
                 self.barrier(t, v);
                 self.emit(Op::Store, Rep::None, f as u16, b.0, v.0, k);
             }
             Form::Transition => {
-                if case.classed {
-                    self.no_mm(t, MetamethodBits::NEWINDEX, ExitTag::Mm, state);
-                }
+                let (rec, bit) = (Some(case.rec), MetamethodBits::NEWINDEX);
+                self.no_mm(t, rec, bit, ExitTag::Mm, state);
                 // Storing nil to an absent key adds nothing.
                 let mut on = None;
                 let add = if self.fact(v).set.intersects(TypeSet::NIL) {
@@ -315,6 +405,7 @@ impl Emitter {
                     let to = self.k64(Rep::Ptr, case.to);
                     self.sites.keep(case.to);
                     self.emit(Op::Store, Rep::None, Field::Shape as u16, t.0, to.0, 0);
+                    self.in_shape(recv, case.to_rec);
                     if let Some(skip) = &mut on {
                         self.leave(skip, []);
                     }
@@ -344,7 +435,7 @@ impl Emitter {
             Found::Slot => {
                 let h = self.walk_value(w);
                 let hp = self.unboxed(h, TypeSet::TAB);
-                let x = self.slot_load(hp, w.loc);
+                let x = self.slot_load(hp, w.loc, &w.ty);
                 self.or_helped(site, recv, x, state)
             }
             Found::Live => {
@@ -373,7 +464,7 @@ impl Emitter {
                     if self.arm(hit) {
                         // The slots are this shape's only in this arm.
                         let base = self.proved(same, true, hp, TypeSet::ANY);
-                        let x = self.slot_load(base, w.loc);
+                        let x = self.slot_load(base, w.loc, &w.ty);
                         let r = self.or_helped(site, recv, x, state);
                         self.leave(&mut on, [r]);
                     }
@@ -443,9 +534,17 @@ impl Emitter {
         }
     }
 
-    fn slot_load(&mut self, base: Val, loc: SlotLoc) -> Val {
+    /// The slot's value, of what its kind says. A value a store left there
+    /// keeps its own fact: it stood before the store's check of it.
+    fn slot_load(&mut self, base: Val, loc: SlotLoc, ty: &SlotType) -> Val {
         let (b, f, k) = self.slot(base, loc);
-        self.load(f, b, k)
+        let at = self.g.insts.len();
+        let v = self.load(f, b, k);
+        if ty.dep != u32::MAX {
+            self.sites.use_deps((ty.dep, 1));
+            self.define(v, at, ty.fact);
+        }
+        v
     }
 
     /// Leave with `Type` unless storing `v` keeps what the case's slot
@@ -456,6 +555,14 @@ impl Emitter {
         let fits = TypeSet::of_classes(case.kind.classes());
         if case.kind == Kind::ANY || fits.contains(held) {
             return;
+        }
+        // A table known in the shape the slot tracks.
+        let known = u32::from(self.fact(v).shape).checked_sub(1);
+        if let Some(rec) = known
+            && self.sites.shapes[rec as usize].word == case.expect
+            && (fits | TypeSet::TAB).contains(held)
+        {
+            return self.sites.use_shape(rec);
         }
         let tag = ExitTag::Type as u16;
         let tracked = |e: &mut Self, table: Val| {
@@ -553,7 +660,8 @@ impl Emitter {
     /// with no integer key past it; else the search, in a cold arm.
     fn table_len(&mut self, v: Val, t: Val, fs: Val) -> Val {
         use Op::*;
-        self.no_mm(t, MetamethodBits::LEN, ExitTag::Mm, fs);
+        let rec = self.shape_of(v);
+        self.no_mm(t, rec, MetamethodBits::LEN, ExitTag::Mm, fs);
         let small = |e: &mut Self, x: Val| e.op1(BoxI32, Rep::Val, x);
         let one = self.k32(Rep::I32, 1);
         let n = self.load(Field::ASize, t, 0);

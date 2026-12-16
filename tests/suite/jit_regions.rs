@@ -6045,3 +6045,263 @@ fn a_constant_native_method_is_called_without_a_check() {
         assert_eq!(count(&stats, "jit exit Const"), 0, "{stats}");
     }
 }
+
+// Step 4s: stable shapes, typed field loads, class dependencies.
+
+/// A receiver checked once is in its stable shape across a call; a call
+/// that moves it leaves at the lazy exit behind it.
+#[test]
+fn a_stable_shape_is_known_across_a_call_that_may_end_it() {
+    let src = "local function mk(x) return {x = x, y = 0} end
+        local all = {}
+        for i = 1, 300 do all[i] = mk(i) end
+        local function hit(o, i) if i == 200 then o.z = i; o.x = 1000 end return 1 end
+        local function f(o, i) o.x = o.x + hit(o, i); o.y = o.x + (o.z or 0); return o.y end
+        local s = 0
+        for i = 1, 300 do s = s + f(all[i], i) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "45650");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// The same where a store through the helper moves another name of it.
+#[test]
+fn a_store_by_the_helper_ends_a_stable_shape() {
+    let src = "local a, b = {p = 1}, {p = 2}
+        local function f(o, u, i)
+          local s = o.p
+          if i > 150 then u['k' .. i] = i; u.q = i end
+          return s + o.p + (o.q or 0)
+        end
+        local s = 0
+        for i = 1, 300 do s = s + f(a, i % 2 == 0 and a or b, i) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "34200");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A load is typed by its slot's kind: a float, a string and a nil stored
+/// by a called function each invalidate.
+#[test]
+fn a_field_load_has_its_slots_kind_until_it_widens() {
+    let src = "local t = {n = 1}
+        local out = {}
+        local function poke(i)
+          if i == 100 then t.n = 2.5 elseif i == 150 then t.n = '7' elseif i == 200 then t.n = nil elseif i == 250 then t.n = 4 end
+        end
+        local function g()
+          local s = 0
+          for i = 1, 300 do poke(i); local n = t.n; if n == nil then s = s + 1 else s = s + n * 2 end end
+          return s
+        end
+        return tostring(g())";
+    assert_eq!(result(src, false), "1606.0");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A table loaded from a slot is in the shape the slot tracks, until one
+/// of another shape is stored there.
+#[test]
+fn a_loaded_table_is_in_the_shape_its_slot_tracks() {
+    let src = "local function leaf(x) return {x = x} end
+        local n = {left = leaf(3)}
+        local function poke(i)
+          if i == 100 then n.left = {y = 1, x = 40} end
+          if i == 200 then n.left = leaf(5) end
+          if i == 250 then n.left.extra = 1; n.left.x = 600 end
+        end
+        local s = 0
+        for i = 1, 300 do poke(i); s = s + n.left.x end
+        return tostring(s)";
+    assert_eq!(result(src, false), "35147");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// And until a table of that shape leaves it.
+#[test]
+fn a_tracked_shape_is_trusted_while_stable() {
+    let src = "local function leaf(x) return {x = x} end
+        local n = {left = leaf(3)}
+        local l = n.left
+        local function poke(i) if i == 150 then l.a = 7; l.x = 9 end end
+        local s = 0
+        for i = 1, 300 do poke(i); s = s + n.left.x + (n.left.a or 0) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "2863");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A store that adds a key tests nothing of a class without `__newindex`,
+/// which getting one invalidates.
+#[test]
+fn a_class_without_newindex_is_a_dependency() {
+    let src = "local C = {__tostring = function() return 'C' end}
+        local os = {}
+        for i = 1, 300 do os[i] = setmetatable({}, C) end
+        local log = 0
+        local function poke(i) if i == 150 then C.__newindex = function(t, k, v) log = log + v end end end
+        local function f(o, i) poke(i); o.x = i end
+        for i = 1, 300 do f(os[i], i) end
+        local s = 0
+        for i = 1, 300 do s = s + (rawget(os[i], 'x') or 0) end
+        return s .. ' ' .. log";
+    assert_eq!(result(src, false), "11175 33975");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// The same for a store over a nil slot.
+#[test]
+fn a_store_over_nil_meets_a_new_newindex() {
+    let src = "local C = {__tostring = function() return 'C' end}
+        local o = setmetatable({x = 1, n = 0}, C)
+        local log = 0
+        local function poke(i)
+          if i == 150 then C.__newindex = function(t, k, v) log = log + (v or 0) end end
+          if i % 3 == 0 then o.x = nil end
+        end
+        local function f(i) poke(i); o.x = i; return rawget(o, 'x') or 0 end
+        local s = 0
+        for i = 1, 300 do s = s + f(i) end
+        return s .. ' ' .. log";
+    assert_eq!(result(src, false), "11175 33975");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A nil slot of a class without `__index` is the load's answer, until the
+/// class gets one.
+#[test]
+fn a_class_without_index_is_a_dependency() {
+    let src = "local C = {__tostring = function() return 'C' end}
+        local o = setmetatable({x = 1}, C)
+        o.x = nil
+        local function poke(i) if i == 150 then C.__index = {x = 5} end if i == 250 then C.__index = function() return 7 end end end
+        local s = 0
+        for i = 1, 300 do poke(i); s = s + (o.x or 1) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "1006");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// `#t` and `t == u` with the shape known test nothing of a class without
+/// `__len` and `__eq`.
+#[test]
+fn classes_without_len_and_eq_are_dependencies() {
+    let src = "local C = {__tostring = function() return 'C' end}
+        local a, b = setmetatable({n = 1, 1, 2, 3}, C), setmetatable({n = 1, 1, 2, 3}, C)
+        local function poke(i)
+          if i == 100 then C.__len = function() return 10 end end
+          if i == 200 then C.__eq = function() return true end end
+        end
+        local s = 0
+        for i = 1, 300 do
+          poke(i)
+          s = s + a.n + b.n + #a
+          if a == b then s = s + 1000 end
+        end
+        return tostring(s)";
+    assert_eq!(result(src, false), "103907");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A class changed after code depended on it is read at run time.
+#[test]
+fn a_volatile_class_is_tested_at_run_time() {
+    let src = "local C = {__tostring = function() return 'C' end}
+        local a, b = setmetatable({n = 1, 1, 2, 3}, C), setmetatable({n = 1, 1, 2, 3}, C)
+        local function run(poke)
+          local s = 0
+          for i = 1, 200 do
+            poke(i)
+            local o = setmetatable({}, C)
+            o.x = i
+            s = s + a.n + b.n + #a + (rawget(o, 'x') or 0)
+            if a == b then s = s + 1000 end
+          end
+          return s
+        end
+        local function none() end
+        local r = run(none)
+        for _, k in ipairs {'__len', '__eq', '__newindex'} do C[k] = function() return 4 end; C[k] = nil end
+        r = r + run(none)
+        r = r + run(function(i)
+          if i == 100 then C.__len = function() return 50 end end
+          if i == 120 then C.__eq = function() return true end end
+          if i == 140 then C.__newindex = function() end end
+        end)
+        return tostring(r)";
+    assert_eq!(result(src, false), "138677");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A site of two shapes reads the shape again after a call.
+#[test]
+fn a_table_moves_between_two_polymorphic_accesses() {
+    let src = "local function poke(o, i) if i == 150 then o.c = 5 end return 0 end
+        local a, b = {x = 1}, {y = 2, x = 3}
+        local s = 0
+        for i = 1, 300 do
+          local o = i % 2 == 0 and a or b
+          s = s + o.x + poke(o, i) + o.x + (o.c or 0)
+        end
+        return tostring(s)";
+    assert_eq!(result(src, false), "1580");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A list walk: the nodes a slot gives, of one shape, then one changed.
+#[test]
+fn a_list_walk_follows_its_nodes() {
+    let src =
+        "local function list(n) local h for i = n, 1, -1 do h = {v = i, next = h} end return h end
+        local function sum(h) local s = 0 while h do s = s + h.v; h = h.next end return s end
+        local s = 0
+        for k = 1, 50 do s = s + sum(list(k % 7)) end
+        local l = list(5)
+        l.next.next.v = 0.5
+        s = s + sum(l)
+        l.next.next.extra = true
+        s = s + sum(l)
+        l.next.next.next = {next = nil, v = 100}
+        return tostring(s + sum(l))";
+    assert_eq!(result(src, false), "521.5");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A constructor's stores and the method after them.
+#[test]
+fn a_constructor_knows_the_shape_it_made() {
+    let src = "local P = {} P.__index = P
+        function P.new(a, b, c) local o = setmetatable({}, P) o.a = a o.b = b o.c = c return o end
+        function P:sum() return self.a + self.b + self.c end
+        local s = 0
+        for i = 1, 300 do s = s + P.new(i, 2, 3):sum() end
+        return tostring(s)";
+    assert_eq!(result(src, false), "46650");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}

@@ -511,6 +511,7 @@ pub(crate) fn compile<'gc>(
             Dep::Class(c, bits) => (c.as_word() as usize, bits.bits() as u64),
             Dep::Shape(s, groups) => (s.as_word() as usize, groups),
             Dep::TypeMt(cell) => (crate::dmm::Gc::as_ptr(cell) as usize, 1),
+            Dep::Field(f) => (f.as_word() as usize, 1),
         };
         match once.iter_mut().find(|o| o.0 == at) {
             Some(o) => o.2 |= groups,
@@ -526,6 +527,7 @@ pub(crate) fn compile<'gc>(
             ),
             crate::jit::build::Dep::Shape(s, _) => s.depend(mc, region, groups),
             crate::jit::build::Dep::TypeMt(cell) => crate::lua::TypeMt::depend(cell, mc, region),
+            crate::jit::build::Dep::Field(f) => f.depend(mc, region),
         }
     }
     Ok(region)

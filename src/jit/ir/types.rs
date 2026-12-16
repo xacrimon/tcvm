@@ -186,6 +186,10 @@ pub(crate) struct Fact {
     /// The Lua types the value may have; for a `Ptr`, those of its object.
     pub(crate) set: TypeSet,
     pub(crate) flags: FactFlags,
+    /// Where the value is a table, the stable shape it is in: its record
+    /// (`Sites::shapes`) + 1, or 0. Whatever could move the table ends the
+    /// region's run at the next `LazyExit`, so calls do not end this.
+    pub(crate) shape: u8,
 }
 
 impl Fact {
@@ -196,6 +200,7 @@ impl Fact {
         Fact {
             set,
             flags: FactFlags::empty(),
+            shape: 0,
         }
     }
 
@@ -220,6 +225,14 @@ impl Fact {
         Fact {
             set: self.set | o.set,
             flags: (self.flags & o.flags) | ((self.flags | o.flags) & FactFlags::PENDING),
+            // A side that is no table says nothing against the other's.
+            shape: if self.shape == o.shape || !o.set.intersects(TypeSet::TAB) {
+                self.shape
+            } else if !self.set.intersects(TypeSet::TAB) {
+                o.shape
+            } else {
+                0
+            },
         }
     }
 
@@ -228,17 +241,19 @@ impl Fact {
         Fact {
             set: self.set & o.set,
             flags: self.flags | o.flags,
+            shape: if o.shape != 0 { o.shape } else { self.shape },
         }
     }
 
     pub(crate) fn bits(self) -> u32 {
-        self.set.bits() as u32 | (self.flags.bits() as u32) << 16
+        self.set.bits() as u32 | (self.flags.bits() as u32) << 16 | (self.shape as u32) << 24
     }
 
     pub(crate) fn from_bits(w: u32) -> Fact {
         Fact {
             set: TypeSet::from_bits_retain(w as u16),
             flags: FactFlags::from_bits_retain((w >> 16) as u8),
+            shape: (w >> 24) as u8,
         }
     }
 }

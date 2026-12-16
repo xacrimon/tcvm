@@ -70,6 +70,9 @@ fields! {
     // object itself, past the collector's header.
     BoxedInt 0,                8 I64 ANY IMMUTABLE false;
     // A shape's class (null for none), and the class's metamethod bits.
+    // A table's shape, read for one guard against a stable shape: past it
+    // the word changes only with an invalidation, so no write kills it.
+    StableShape layout::T_SHAPE, 8 Ptr ANY IMMUTABLE false;
     ShapeClass crate::env::Shape::MT_CACHE_OFFSET, 8 Ptr ANY IMMUTABLE false;
     ClassBits crate::env::MtCache::BITS_OFFSET, 4 I32 ANY META false;
     // The table a class's `__index` names (any other value: not compared

@@ -79,6 +79,10 @@ impl Copy {
             if i.op != Op::Param {
                 break;
             }
+            // One without a use is not made, nor need its inputs be.
+            if !a.live(Val(p), i) {
+                continue;
+            }
             let set = a.ty[p as usize];
             let v = self.map[g.inputs(Val(p))[from_pred] as usize];
             // A loop's entry edge carries the checks its parameters need.
@@ -168,21 +172,26 @@ impl Copy {
                 at = self.edges[at as usize].1;
             }
             came.reverse();
+            let mut params = 0;
             for v in d.start..d.end {
                 let i = &g.insts[v as usize];
                 self.map[v as usize] = match i.op {
+                    _ if !a.live(Val(v), i) => continue,
                     Op::Param => {
-                        let j = (v - d.start) as usize;
+                        let j = params;
+                        params += 1;
                         self.scratch.clear();
                         (self.scratch).extend(came.iter().map(|&at| self.vals[at as usize + j]));
                         let set = a.ty[v as usize];
                         e.param(
                             rep_of(a, Val(v), i, set),
-                            Some(Fact::of(set)),
+                            Some(Fact {
+                                shape: a.shape[v as usize],
+                                ..Fact::of(set)
+                            }),
                             &self.scratch,
                         )
                     }
-                    _ if !a.live(Val(v), i) => continue,
                     Op::FrameState => {
                         let (pc, entries) = g.entries(Val(v));
                         self.entries.clear();
@@ -286,6 +295,13 @@ impl Copy {
                         e.g.extra.extend(run);
                         e.lower(i.op, i.rep, i.aux, at, 3, self.map[i.c as usize].0)
                     }
+                    // What the builder read of the slot's kind goes along.
+                    Op::Load => {
+                        let at = e.g.insts.len();
+                        let r = self.inst(g, e, i);
+                        e.define(r, at, g.facts[v as usize]);
+                        r
+                    }
                     _ if i.op.has(Flags::PLAIN) => self.inst(g, e, i),
                     _ => bug!("{:?} has no copy", i.op),
                 };
@@ -321,6 +337,7 @@ impl Copy {
             let d = g.block(to);
             (d.start..d.end)
                 .take_while(|&p| g.insts[p as usize].op == Op::Param)
+                .filter(|&p| a.live(Val(p), &g.insts[p as usize]))
                 .any(|p| {
                     let v = s.map[g.inputs(Val(p))[pred] as usize];
                     e.g.rep(v) != rep_of(a, Val(p), &g.insts[p as usize], a.ty[p as usize])

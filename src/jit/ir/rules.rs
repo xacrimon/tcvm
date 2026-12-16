@@ -92,6 +92,17 @@ impl Emitter {
                         None
                     }
                     _ if a == b => Some(self.k32(Rep::B1, cc.eval_i(0, 0) as u32)),
+                    // A constant of a type the value is not.
+                    (None, Some(k))
+                        if matches!(cc, Cc::Eq | Cc::Ne)
+                            && (self.g.rep(a), self.g.rep(b)) == (Rep::Val, Rep::Val) =>
+                    {
+                        let f = self.fact(a);
+                        // SAFETY: a `K64` `Val` names no heap object.
+                        let of = TypeSet::of(unsafe { Value::from_raw(k as u64) });
+                        (!f.pending() && !f.set.intersects(of))
+                            .then(|| self.k32(Rep::B1, (cc == Cc::Ne) as u32))
+                    }
                     _ => None,
                 }
             }

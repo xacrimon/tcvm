@@ -84,6 +84,8 @@ pub(crate) enum Dep<'gc> {
     Shape(crate::env::Shape<'gc>, u64),
     /// The type's metatable stays.
     TypeMt(Gc<'gc, crate::lua::TypeMt<'gc>>),
+    /// The slot's kind, and the shape of its tables, stay.
+    Field(crate::env::shape::Field<'gc>),
 }
 
 struct Builder<'a, 'gc> {
@@ -119,6 +121,8 @@ struct Builder<'a, 'gc> {
     /// The shapes the site records name: those the code compares with
     /// (`Sites::kept`) the region keeps alive.
     shapes: Vec<crate::env::Shape<'gc>>,
+    /// The holder's slot the walk under way found, for its type.
+    holder_slot: Option<crate::env::shape::Field<'gc>>,
     /// The instructions compiled as a deopt for want of code.
     missing: Vec<Bc>,
     /// Where the values up to the thread's `top` start, after a call that
@@ -163,6 +167,7 @@ pub(crate) fn build<'gc>(
         pc: entry_pc,
         state: Val::NONE,
         shapes: Vec::new(),
+        holder_slot: None,
         missing: Vec::new(),
         open_top: None,
     };
@@ -654,6 +659,7 @@ impl Builder<'_, '_> {
             let pending = Fact {
                 set: TypeSet::ANY,
                 flags: FactFlags::PENDING,
+                shape: 0,
             };
             let live = self.live(start);
             let assigned = self.loops[l].assigned;

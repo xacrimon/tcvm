@@ -539,9 +539,11 @@ impl Emitter {
                         if e.kind_arm(&mut other, tab, &mut |e, q| {
                             // Either one's `__eq` would be called.
                             let x = e.check_type(p, tab, s.tag, s.fs);
-                            e.no_mm(x, MetamethodBits::EQ, ExitTag::Mm, s.fs);
+                            let rec = e.shape_of(p);
+                            e.no_mm(x, rec, MetamethodBits::EQ, ExitTag::Mm, s.fs);
                             let y = e.check_type(q, tab, s.tag, s.fs);
-                            e.no_mm(y, MetamethodBits::EQ, ExitTag::Mm, s.fs);
+                            let rec = e.shape_of(q);
+                            e.no_mm(y, rec, MetamethodBits::EQ, ExitTag::Mm, s.fs);
                             e.leave(&mut no, []);
                         }) {
                             e.leave(&mut no, []);

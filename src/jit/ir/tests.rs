@@ -1137,12 +1137,15 @@ mod fields {
     fn case(shape: u64, form: Form) -> Case {
         Case {
             shape,
+            rec: 0,
             form,
             classed: false,
             loc: inline(0),
             kind: Kind::ANY,
             expect: 0,
+            ty: crate::jit::ir::sites::SlotType::ANY,
             to: 0,
+            to_rec: 0,
             walk: crate::jit::ir::sites::Walk::NONE,
         }
     }
@@ -1150,12 +1153,26 @@ mod fields {
     fn site(t: &T, cases: &[Case]) -> u16 {
         let mut all = [case(0, Form::Helper); 4];
         all[..cases.len()].copy_from_slice(cases);
+        // Every shape unstable, a class read at run time.
+        for c in &mut all[..cases.len()] {
+            c.rec = t.e().sites.shapes.len() as u32;
+            c.to_rec = c.rec;
+            t.e().sites.shapes.push(crate::jit::ir::sites::ShapeRec {
+                word: c.shape,
+                stable: false,
+                class: if c.classed { 0x9000 } else { 0 },
+                volatile: true,
+                has: crate::env::MetamethodBits::empty(),
+                dep: 0,
+            });
+        }
         let s = FieldSite {
             key: 0,
             n: cases.len() as u8,
             cases: all,
             string: crate::jit::ir::sites::Walk::NONE,
             pinned: false,
+            result: Fact::ANY,
         };
         t.e().sites.field(s).unwrap()
     }
@@ -1311,15 +1328,15 @@ mod fields {
         // The tracked shape is not one the region keeps.
         assert_eq!(t.e().sites.kept, [0x100]);
         t.done();
-        // Under a class, `__newindex` is looked for where the slot is nil:
-        // that arm, the one that reads the class, and the barrier's.
+        // Under a class read at run time, `__newindex` is looked for where
+        // the slot is nil: that arm, and the barrier's.
         let t = start(true);
         let classed = Case {
             classed: true,
             ..case(0x100, Form::Own)
         };
         set(&t, site(&t, &[classed]), t.slot(0), t.slot(1));
-        assert_eq!((count(&t, Br), count(&t, Store)), (3, 1));
+        assert_eq!((count(&t, Br), count(&t, Store)), (2, 1));
         t.done();
     }
 
@@ -1373,6 +1390,7 @@ mod fields {
         let pending = Fact {
             set: TypeSet::ANY,
             flags: FactFlags::PENDING,
+            shape: 0,
         };
         let recv = t.e().param(Rep::Val, Some(pending), &[first]);
         let v = get(&t, site(&t, &[case(0x100, Form::Own)]), recv);
@@ -1578,6 +1596,7 @@ mod lengths_and_loops {
         let pending = Fact {
             set: TypeSet::ANY,
             flags: FactFlags::PENDING,
+            shape: 0,
         };
         let x = t.e().param(Rep::Val, Some(pending), &[first]);
         let ops = prep(&t, Spec::I32, x, t.slot(1), small(&t, 1));
@@ -1864,6 +1883,7 @@ mod arithmetic {
             let pending = Fact {
                 set: TypeSet::ANY,
                 flags: FactFlags::PENDING,
+                shape: 0,
             };
             let sum = t.e().param(Rep::Val, Some(pending), &[zero]);
             let more = t.cmp(Op::Cmp, Cc::Eq, t.slot(6), t.slot(7));
@@ -2161,4 +2181,43 @@ mod compares {
         );
         t.done();
     }
+}
+
+/// The shape of a fact holds where the value is a table: a join with a side
+/// that is none keeps it, with another shape loses it.
+#[test]
+fn shape_facts_join_and_meet() {
+    use super::types::Fact;
+    let of = |set, shape| Fact {
+        shape,
+        ..Fact::of(set)
+    };
+    let (tab, nil) = (TypeSet::TAB, TypeSet::NIL);
+    assert_eq!(of(tab, 3).join(of(tab, 3)), of(tab, 3));
+    assert_eq!(of(tab, 3).join(of(tab, 4)), of(tab, 0));
+    assert_eq!(of(tab, 3).join(of(tab, 0)), of(tab, 0));
+    assert_eq!(of(tab, 3).join(of(nil, 0)), of(tab | nil, 3));
+    assert_eq!(of(nil, 0).join(of(tab, 3)), of(tab | nil, 3));
+    assert_eq!(of(tab | nil, 0).meet(of(TypeSet::ANY, 3)), of(tab | nil, 3));
+    assert_eq!(of(tab, 3).meet(Fact::of(tab)), of(tab, 3));
+    let f = of(tab | nil, 254);
+    assert_eq!(Fact::from_bits(f.bits()), f);
+}
+
+/// A shape past what a fact can name, and an unstable one, give no fact.
+#[test]
+fn shapes_past_a_facts_reach_are_not_named() {
+    let mut sites = super::sites::Sites::default();
+    for k in 0..256 {
+        sites.shapes.push(super::sites::ShapeRec {
+            word: k,
+            stable: k != 1,
+            class: 0,
+            volatile: false,
+            has: crate::env::MetamethodBits::empty(),
+            dep: 0,
+        });
+    }
+    let got = [0, 1, 253, 254, 255].map(|k| sites.shape_fact(k));
+    assert_eq!(got, [1, 0, 254, 0, 0]);
 }

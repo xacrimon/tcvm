@@ -6,7 +6,7 @@ use super::Builder;
 use super::Dep;
 use crate::env::MtCache;
 use crate::env::function::InlineCache;
-use crate::env::shape::Kind;
+use crate::env::shape::{Field as Slot, Kind};
 use crate::env::table::SlotLoc;
 use crate::env::value::Value;
 use crate::env::{LuaString, MetamethodBits, Shape};
@@ -18,8 +18,8 @@ use crate::jit::feedback::MAX_SHAPES;
 use crate::jit::ir::access::ARRAY;
 use crate::jit::ir::fields::Field;
 use crate::jit::ir::ops::{Cc, ExitTag, Helper, Op};
-use crate::jit::ir::sites::{Case, FieldSite, Form, Found, Walk};
-use crate::jit::ir::types::{Rep, TypeSet};
+use crate::jit::ir::sites::{ASSUMED, Case, FieldSite, Form, Found, ShapeRec, SlotType, Walk};
+use crate::jit::ir::types::{Fact, Rep, TypeSet};
 use crate::jit::ir::{BlockFlags, Val};
 
 /// The most `__index` levels a compile walks: a deeper chain, or a cycle,
@@ -159,12 +159,15 @@ impl<'gc> Builder<'_, 'gc> {
         }
         let none = Case {
             shape: 0,
+            rec: 0,
             form: Form::Helper,
             classed: false,
             loc: SlotLoc::from_raw(0),
             kind: Kind::ANY,
             expect: 0,
+            ty: SlotType::ANY,
             to: 0,
+            to_rec: 0,
             walk: Walk::NONE,
         };
         let mut site = FieldSite {
@@ -173,17 +176,20 @@ impl<'gc> Builder<'_, 'gc> {
             cases: [none; MAX_SHAPES],
             string: Walk::NONE,
             pinned: false,
+            result: Fact::ANY,
         };
         // More shapes than a site takes: megamorphic, the helper's.
         if shapes.len() <= MAX_SHAPES {
             for (k, &s) in shapes.iter().enumerate() {
                 site.cases[k] = self.case(s, key, get, none);
-                self.shapes.push(s);
             }
             site.n = shapes.len() as u8;
         }
         if get && self.proto.feedback.bits(self.pc as usize) & fb::STR != 0 {
             site.string = self.string_walk(key);
+        }
+        if get {
+            site.result = self.e.sites.result(&site);
         }
         let at = self.e.sites.field(site);
         if at.is_none() {
@@ -195,6 +201,7 @@ impl<'gc> Builder<'_, 'gc> {
     /// What an access of `key` does for tables of shape `s`.
     fn case(&mut self, s: Shape<'gc>, key: LuaString<'gc>, get: bool, none: Case) -> Case {
         let mut c = Case {
+            rec: self.shape_rec(s),
             shape: s.as_word(),
             classed: s.mt_cache().is_some(),
             ..none
@@ -205,7 +212,10 @@ impl<'gc> Builder<'_, 'gc> {
         let slot = s.find_slot(key);
         if get {
             match slot {
-                Some(k) => (c.form, c.loc) = (Form::Own, SlotLoc::new(s, k)),
+                Some(k) => {
+                    (c.form, c.loc) = (Form::Own, SlotLoc::new(s, k));
+                    c.ty = self.slot_type(s.field(k));
+                }
                 None => c.form = Form::Absent,
             }
             if slot.is_none() && c.classed {
@@ -240,12 +250,66 @@ impl<'gc> Builder<'_, 'gc> {
                 if !to.is_dict() && !loc.spilled() && f.kind() != Kind::NONE {
                     (c.form, c.loc, c.to) = (Form::Transition, loc, to.as_word());
                     (c.kind, c.expect) = (f.store_kind(), f.shape().map_or(0, Shape::as_word));
-                    self.shapes.push(to);
+                    c.to_rec = self.shape_rec(to);
                 }
             }
             None => {}
         }
         c
+    }
+
+    /// The record of shape `s`, with its dependencies: those on a class are
+    /// on what it lacks.
+    fn shape_rec(&mut self, s: Shape<'gc>) -> u32 {
+        let word = s.as_word();
+        if let Some(k) = self.e.sites.shapes.iter().position(|r| r.word == word) {
+            return k as u32;
+        }
+        self.shapes.push(s);
+        let dep = self.deps.len() as u32;
+        self.depend(Dep::Shape(s, deps::SHAPE_GROUP));
+        let class = s.mt_cache();
+        if let Some(c) = class {
+            for bit in ASSUMED {
+                self.depend(Dep::Class(c, bit));
+            }
+        }
+        self.e.sites.shapes.push(ShapeRec {
+            word,
+            stable: s.is_stable() && !s.is_dict(),
+            class: class.map_or(0, MtCache::as_word),
+            volatile: class.is_some_and(|c| c.is_stale() || c.is_volatile()),
+            has: class.map_or(MetamethodBits::empty(), |c| c.get()),
+            dep,
+        });
+        self.e.sites.shapes.len() as u32 - 1
+    }
+
+    /// What slot `f` says of its values: its kind's types, and the shape of
+    /// its tables while that is stable. A weak table's slot the collector
+    /// clears widens its kind; collections run in exits and calls only, so
+    /// the code meets the nil past a `LazyExit`.
+    fn slot_type(&mut self, f: Slot<'gc>) -> SlotType {
+        let kind = f.kind();
+        // `NONE`: only a constructor's own table before its stores holds it.
+        if kind == Kind::ANY || kind == Kind::NONE {
+            return SlotType::ANY;
+        }
+        let shape = match f.shape().filter(|s| s.is_stable()) {
+            Some(s) => {
+                let rec = self.shape_rec(s);
+                self.e.sites.shape_fact(rec)
+            }
+            None => 0,
+        };
+        self.depend(Dep::Field(f));
+        SlotType {
+            fact: Fact {
+                shape,
+                ..Fact::of(TypeSet::of_classes(kind.classes()))
+            },
+            dep: self.deps.len() as u32 - 1,
+        }
     }
 
     /// Assume `d`, for the record being made: its index in `Sites::deps_used`.
@@ -271,6 +335,9 @@ impl<'gc> Builder<'_, 'gc> {
             self.e.sites.deps_used.truncate(at);
         }
         w.deps = (at as u32, (self.deps.len() - at) as u32);
+        if let (Found::Slot | Found::Live, Some(f)) = (w.found, self.holder_slot.take()) {
+            w.ty = self.slot_type(f);
+        }
         w
     }
 
@@ -314,6 +381,7 @@ impl<'gc> Builder<'_, 'gc> {
                         self.holder(w, h);
                         (w.class, w.holder_shape) = (class.as_word(), hs.as_word());
                         w.loc = SlotLoc::new(hs, k);
+                        self.holder_slot = Some(hs.field(k));
                         self.shapes.push(hs);
                         Found::Live
                     }
@@ -325,6 +393,7 @@ impl<'gc> Builder<'_, 'gc> {
                 if hs.slot_mutable(k) {
                     self.holder(w, h);
                     w.loc = SlotLoc::new(hs, k);
+                    self.holder_slot = Some(hs.field(k));
                     return Found::Slot;
                 }
                 self.depend(Dep::Shape(hs, deps::slot_group(k)));
@@ -372,8 +441,10 @@ impl<'gc> Builder<'_, 'gc> {
         if w.found == Found::Helper {
             self.deps.truncate(at);
             self.e.sites.deps_used.truncate(at);
+            return w;
         }
-        w.deps = (at as u32, (self.deps.len() - at) as u32);
+        // The walk's own, with the metatable's before them.
+        w.deps = (at as u32, w.deps.0 + w.deps.1 - at as u32);
         w
     }
 
