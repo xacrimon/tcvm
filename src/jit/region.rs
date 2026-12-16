@@ -254,6 +254,10 @@ pub(crate) struct Region<'gc> {
     /// A function region's entry for compiled callers, or null.
     #[collect(require_static)]
     pub(crate) fast_entry: *const u8,
+    /// Its entry for callers that know it: the first parameters in
+    /// registers, no count; null where `fast_entry` is.
+    #[collect(require_static)]
+    pub(crate) reg_entry: *const u8,
     /// Every heap value the code or a snapshot embeds.
     pub(crate) pool: Box<[Value<'gc>]>,
     /// Every shape the code embeds.
@@ -277,7 +281,7 @@ pub(crate) struct Region<'gc> {
     #[collect(require_static)]
     pub(crate) entry_fails: Cell<u32>,
     pub(crate) proto: Gc<'gc, Prototype<'gc>>,
-    /// The prototypes of known callees (`Func::protos`), whose states
+    /// The prototypes of known callees (`KnownLua::index`), whose states
     /// repoint the code's direct calls of them.
     pub(crate) protos: Box<[Gc<'gc, Prototype<'gc>>]>,
     /// The functions of exits' sites outside their snapshots' frames.
@@ -306,6 +310,9 @@ pub(crate) struct Region<'gc> {
     /// it, by the code offset of the return addresses naming them.
     #[collect(require_static)]
     pub(crate) sites: Box<[Site]>,
+    /// `sites`' first, for `abi::known_miss`.
+    #[collect(require_static)]
+    pub(crate) sites_at: *const Site,
     /// For a region with dependencies, what `invalidate` writes: (patch point,
     /// jump target), code offsets, the entry's and each lazy exit's.
     #[collect(require_static)]
@@ -360,6 +367,16 @@ impl<'gc> Region<'gc> {
         }
     }
 
+    /// Point the direct call at code offset `at` at `entry`, or where that is
+    /// 0 at its stub.
+    pub(crate) fn call_at(&self, at: u32, stub: u32, entry: usize) {
+        let to = match entry {
+            0 => self.code.rx() as usize + stub as usize,
+            e => e,
+        };
+        self.code.patch_call(at as usize, to);
+    }
+
     /// The region whose code holds the return address `ra`: its pointer is
     /// the code block's first word.
     ///
@@ -381,6 +398,7 @@ impl<'gc> Region<'gc> {
 pub(crate) mod layout {
     use super::Region;
 
+    pub(crate) const SITES_AT: usize = std::mem::offset_of!(Region<'static>, sites_at);
     pub(crate) const NUM_SPILLS: usize = std::mem::offset_of!(Region<'static>, num_spills);
     #[cfg(target_arch = "aarch64")]
     pub(crate) const FRAME_SIZE: usize = std::mem::offset_of!(Region<'static>, frame_size);

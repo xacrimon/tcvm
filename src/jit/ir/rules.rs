@@ -453,10 +453,10 @@ impl Emitter {
                     None => Some(c),
                 }
             }
-            K32 | K64 | KF64 | KObj | Base | Thread | Load | Store | LoadIdx | StoreIdx
+            K32 | K64 | KF64 | KObj | Base | Thread | Load | Store | LoadIdx | StoreIdx | Arg
             | SlotLoad | SlotStore | Deopt | LazyExit | FrameState | Param | Jump | Ret
-            | CallHelper | Call | CallEntry | CallLevel | Result | GetIndex | SetIndex
-            | GetField | SetField | Barrier | Len => None,
+            | CallHelper | Call | CallEntry | CallDirect | CallLevel | Result | GetIndex
+            | SetIndex | GetField | SetField | Barrier | Len => None,
             Concat => (self.lowered).then(|| self.helped(Helper::Concat, 0, &[a, b], c)),
             ForStart | ForStep | ForLimit | ForSkip => self.for_prep(i),
             ForMore | ForNext => self.for_step(i),

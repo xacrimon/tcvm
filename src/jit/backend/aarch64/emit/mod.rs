@@ -10,7 +10,7 @@ use crate::jit::backend::aarch64::asm::{
 };
 use crate::jit::backend::aarch64::inst::MOp;
 use crate::jit::backend::emit::{
-    Emitted, ExitOut, Selected, SiteOut, SiteRep, Src, rotate_loops, thread_jumps,
+    DirectOut, Emitted, ExitOut, Selected, SiteOut, SiteRep, Src, rotate_loops, thread_jumps,
 };
 use crate::jit::backend::ra::{Edit, InstOrEdit, Output};
 use crate::jit::backend::reg::{Allocation, Block, Inst, PReg, RegClass};
@@ -28,6 +28,15 @@ macro_rules! addr {
     };
 }
 
+/// A `CallDirect`: its instruction and callee (`Selected::direct`), its `bl`
+/// and the stub that calls while the callee has no entry.
+struct Direct {
+    inst: usize,
+    callee: u32,
+    at: Label,
+    stub: Label,
+}
+
 struct Em<'a> {
     a: Asm,
     v: &'a VCode,
@@ -42,6 +51,7 @@ struct Em<'a> {
     /// The moves of the edges that do not fall through: where the stub is,
     /// the branch and its edge, and where the stub goes on to.
     stubs: Vec<(Label, usize, usize, Label)>,
+    direct: Vec<Direct>,
     /// Each lazy exit's patch point and exit (`MOp::LazyExit`).
     lazy: Vec<(Label, u32)>,
     rt: u64,
@@ -92,6 +102,7 @@ pub(crate) fn emit(
         region_word: a.new_label(),
         frame: ((FRAME_SPILLS + 8 * out.num_spillslots) as u32).next_multiple_of(16),
         stubs: Vec::new(),
+        direct: Vec::new(),
         lazy: Vec::new(),
         rt,
         v: &s.vcode,
@@ -109,6 +120,10 @@ pub(crate) fn emit(
         .count();
     let loops = &s.layout.loops;
     let tops = rotate_loops(&s.vcode, loops, &em.labels, &em.dest, &mut laid, hot);
+    if laid[0] != 0 {
+        bug!("the entries run on into the entry block");
+    }
+    let entries = fast.map(|f| em.entries(&f, s.lazy));
     // Each call's return address.
     let mut returns: Vec<(usize, Label)> = Vec::new();
     for (at, &b) in laid.iter().enumerate() {
@@ -125,7 +140,7 @@ pub(crate) fn emit(
                 InstOrEdit::Inst(i) => {
                     em.inst(i.index(), b as usize, next);
                     let op = MOp::of(s.vcode.insts[i.index()].op);
-                    if matches!(op, MOp::CallEntry | MOp::CallLevel) {
+                    if matches!(op, MOp::CallEntry | MOp::CallDirect | MOp::CallLevel) {
                         let l = em.a.new_label();
                         em.a.bind(l);
                         returns.push((i.index(), l));
@@ -152,46 +167,14 @@ pub(crate) fn emit(
     } else {
         em.a.bind(dispatch);
     }
+    if let Some(f) = &fast {
+        em.load_params(f);
+    }
     em.a.adr(X16, em.labels[0]);
     em.a.b_far(addr!(abi::level_enter));
-    // Where a Lua caller enters (`abi::call_miss` for its misses): the
-    // frame's window and the native stack checked, missing parameters nil
-    // (section 8.3's region-entry exception), on to the frame's opening.
-    let fast_entry = fast.map(|f| {
-        let (entry, miss) = (em.a.new_label(), em.a.new_label());
-        let (x9, x10) = (Gpr(9), Gpr(10));
-        em.a.align(16);
-        if s.lazy {
-            em.a.patch_point(entry);
-        } else {
-            em.a.bind(entry);
-        }
-        em.a.mov_sp(x9, SP);
-        em.a.ldr(x10, THREAD, crate::jit::layout::NATIVE_LIMIT as i32);
-        em.a.cmp(Sz::X, x9, x10);
-        em.a.b_cond(Cond::Lo, miss);
-        em.a.ldr(x9, THREAD, crate::jit::layout::THREAD_STACK_END as i32);
-        em.a.add_imm(Sz::X, x10, BASE, 8 * f.window as u64);
-        em.a.cmp(Sz::X, x10, x9);
-        em.a.b_cond(Cond::Hi, miss);
-        if f.params > 0 {
-            let (fill, more) = (em.a.new_label(), em.a.new_label());
-            em.a.cmp_imm(Sz::X, INSN, f.params as u64);
-            em.a.b_cond(Cond::Lo, fill);
-            em.a.b(em.labels[0]);
-            em.a.bind(fill);
-            em.a.mov_imm(x9, crate::env::value::NIL);
-            em.a.bind(more);
-            em.a.str_idx(x9, BASE, INSN, Extend::Lsl, true);
-            em.a.add_imm(Sz::X, INSN, INSN, 1);
-            em.a.cmp_imm(Sz::X, INSN, f.params as u64);
-            em.a.b_cond(Cond::Lo, more);
-        }
-        em.a.b(em.labels[0]);
-        em.a.bind(miss);
-        em.a.b_far(addr!(abi::call_miss));
-        (entry, miss)
-    });
+    if let (Some(f), Some(e)) = (&fast, &entries) {
+        em.entry_stubs(f, e);
+    }
     // One stub per exit and the region's exit trampoline, which they share.
     let exit_region = em.a.new_label();
     for k in 0..em.exit_labels.len() {
@@ -204,6 +187,24 @@ pub(crate) fn emit(
     em.a.ldr_label(X17, em.region_word);
     em.a.orr_shift(Sz::X, X16, X17, X16, Shift::Lsl, 48);
     em.a.b_far(addr!(abi::exit_common));
+    // A direct call without an entry to call (`abi::known_miss`, x16 the
+    // region and the site's index): the sites go by return address, as the
+    // calls were laid out.
+    if !em.direct.is_empty() {
+        let miss = em.a.new_label();
+        for k in 0..em.direct.len() {
+            let (inst, stub) = (em.direct[k].inst, em.direct[k].stub);
+            let site = returns.iter().position(|r| r.0 == inst);
+            let site = site.unwrap_or_else(|| bug!("a direct call without its return address"));
+            em.a.bind(stub);
+            em.a.movz(Sz::W, X16, site as u16, 0);
+            em.a.b(miss);
+        }
+        em.a.bind(miss);
+        em.a.ldr_label(X17, em.region_word);
+        em.a.orr_shift(Sz::X, X16, X17, X16, Shift::Lsl, 48);
+        em.a.b_far(addr!(abi::known_miss));
+    }
     // An invalidated dispatch entry, entered as a handler: the interpreter
     // retires the entry and runs the instruction (`jit_dead_entry`).
     let dead = s.lazy.then(|| {
@@ -232,14 +233,25 @@ pub(crate) fn emit(
     let mut lazy: Vec<(u32, u32)> = Vec::new();
     if let Some(dead) = dead {
         lazy.push((at(dispatch), at(dead)));
-        if let Some((entry, miss)) = fast_entry {
-            lazy.push((at(entry), at(miss)));
+        if let Some(e) = &entries {
+            lazy.push((at(e.regs), at(e.regs_miss)));
+            if e.fast != e.regs {
+                lazy.push((at(e.fast), at(e.miss)));
+            }
         }
     }
     lazy.extend((em.lazy.iter()).map(|&(p, k)| (at(p), at(em.exit_labels[k as usize]))));
     Ok(Emitted {
         lazy,
-        fast_entry: fast_entry.map(|(entry, _)| at(entry)),
+        fast_entry: entries.as_ref().map(|e| at(e.fast)),
+        reg_entry: entries.as_ref().map(|e| at(e.regs)),
+        direct: (em.direct.iter())
+            .map(|d| DirectOut {
+                at: at(d.at),
+                stub: at(d.stub),
+                callee: s.direct[d.callee as usize],
+            })
+            .collect(),
         sites,
         entry: at(dispatch),
         num_spills: out.num_spillslots as u32,
@@ -321,7 +333,102 @@ fn exit_out(s: &Selected, out: &Output, k: usize) -> ExitOut {
     }
 }
 
+/// Where Lua callers enter a function region, and where the checks there
+/// go (section 8.3's region-entry exception).
+struct Entries {
+    /// The arguments in the slots, their count in `INSN`.
+    fast: Label,
+    /// The first parameters in x0 up, no count.
+    regs: Label,
+    /// Fewer arguments than parameters; the parameters loaded.
+    fill: Label,
+    loads: Label,
+    /// On to the level's call, from each entry.
+    miss: Label,
+    regs_miss: Label,
+}
+
 impl<'a> Em<'a> {
+    /// The fast entry, on into the register entry, on into the body's
+    /// frame opening, which is laid out next.
+    fn entries(&mut self, f: &Fast, patchable: bool) -> Entries {
+        let regs = self.a.new_label();
+        let e = Entries {
+            fast: if f.params == 0 {
+                regs
+            } else {
+                self.a.new_label()
+            },
+            regs,
+            fill: self.a.new_label(),
+            loads: self.a.new_label(),
+            miss: self.a.new_label(),
+            regs_miss: self.a.new_label(),
+        };
+        self.a.align(16);
+        let bind = |em: &mut Self, l: Label| {
+            if patchable {
+                em.a.patch_point(l);
+            } else {
+                em.a.bind(l);
+            }
+        };
+        if f.params > 0 {
+            bind(self, e.fast);
+            self.a.cmp_imm(Sz::X, INSN, f.params as u64);
+            self.a.b_cond(Cond::Lo, e.fill);
+            self.a.bind(e.loads);
+            self.load_params(f);
+        }
+        bind(self, e.regs);
+        self.a.mov_sp(Gpr(9), SP);
+        (self.a).ldr(Gpr(10), THREAD, crate::jit::layout::NATIVE_LIMIT as i32);
+        self.a.cmp(Sz::X, Gpr(9), Gpr(10));
+        self.a.b_cond(Cond::Lo, e.regs_miss);
+        self.window(f, e.regs_miss);
+        e
+    }
+
+    /// To `miss` where the frame's window is past the committed stack.
+    fn window(&mut self, f: &Fast, miss: Label) {
+        (self.a).ldr(Gpr(9), THREAD, crate::jit::layout::THREAD_STACK_END as i32);
+        self.a.add_imm(Sz::X, Gpr(10), BASE, 8 * f.window as u64);
+        self.a.cmp(Sz::X, Gpr(10), Gpr(9));
+        self.a.b_cond(Cond::Hi, miss);
+    }
+
+    /// The first parameters from their slots to their registers.
+    fn load_params(&mut self, f: &Fast) {
+        for k in 0..f.params.min(abi::REG_ARGS as u32) {
+            self.a.ldr(Gpr(k as u8), BASE, 8 * k as i32);
+        }
+    }
+
+    /// The entries' code out of the way.
+    fn entry_stubs(&mut self, f: &Fast, e: &Entries) {
+        if f.params > 0 {
+            self.a.bind(e.fill);
+            self.window(f, e.miss);
+            let more = self.a.new_label();
+            self.a.mov_imm(Gpr(9), crate::env::value::NIL);
+            self.a.bind(more);
+            self.a.str_idx(Gpr(9), BASE, INSN, Extend::Lsl, true);
+            self.a.add_imm(Sz::X, INSN, INSN, 1);
+            self.a.cmp_imm(Sz::X, INSN, f.params as u64);
+            self.a.b_cond(Cond::Lo, more);
+            self.a.b(e.loads);
+        }
+        // The level's call finds the parameters in their slots. One past the
+        // committed stack was missing: nil, as the growth makes it again.
+        self.a.bind(e.regs_miss);
+        for k in 0..f.params.min(abi::REG_ARGS as u32) {
+            self.a.str(Gpr(k as u8), BASE, 8 * k as i32);
+        }
+        self.a.mov_imm(INSN, f.params as u64);
+        self.a.bind(e.miss);
+        self.a.b_far(addr!(abi::call_miss));
+    }
+
     fn allocs(&self, i: usize) -> &[Allocation] {
         self.out.inst_allocs(self.v, Inst::new(i))
     }

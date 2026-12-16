@@ -330,7 +330,8 @@ fn compile_once<'gc>(
     pool.words.clear();
     high.metrics = crate::jit::layout::rt_read(ctx, crate::jit::layout::METRICS) as u64;
     high.sites.clear();
-    let (mut shapes, missing, deps) = crate::jit::build::build(high, pool, ctx, &cfg, closure, pc);
+    let (mut shapes, missing, deps, protos) =
+        crate::jit::build::build(high, pool, ctx, &cfg, closure, pc);
     #[cfg(feature = "tcvm-dev")]
     for op in missing {
         (ctx.runtime().stats).count(1, || format!("jit unsupported {}", op.name()));
@@ -376,7 +377,7 @@ fn compile_once<'gc>(
     mark!(1);
     let sel = &mut scratch.selected;
     sel.lazy = high.sites.any_deps();
-    scratch.select.run(&low.g, pool, sel)?;
+    scratch.select.run(&low.g, pool, &high.sites, sel)?;
     mark!(2);
     let out = &(ctx.jit().ra.borrow_mut())
         .run(&sel.vcode, &sel.layout.emit, sel.layout.hot)
@@ -519,6 +520,7 @@ fn compile_once<'gc>(
         })
         .collect();
     sites.sort_unstable_by_key(|s| s.key);
+    let sites = sites.into_boxed_slice();
     let mut nest = Vec::new();
     if cfg.code[pc as usize].op() != crate::instruction::Op::FUNC {
         let mut l = cfg.loop_of[cfg.block_of[pc as usize] as usize];
@@ -536,6 +538,9 @@ fn compile_once<'gc>(
             fast_entry: em
                 .fast_entry
                 .map_or(std::ptr::null(), |o| start.wrapping_add(o as usize)),
+            reg_entry: em
+                .reg_entry
+                .map_or(std::ptr::null(), |o| start.wrapping_add(o as usize)),
             // SAFETY: the words of values the builder read from live objects.
             pool: (pool.words.iter())
                 .map(|&w| unsafe { Value::from_raw(w) })
@@ -549,7 +554,7 @@ fn compile_once<'gc>(
             entry_regs: Box::new([]),
             entry_fails: std::cell::Cell::new(0),
             proto: closure.proto,
-            protos: Box::new([]),
+            protos: protos.into_boxed_slice(),
             site_protos: Box::new([]),
             entry_pc: pc,
             window: 0,
@@ -559,7 +564,8 @@ fn compile_once<'gc>(
             frame_size: em.frame_size,
             retired: std::cell::Cell::new(false),
             exit_hot: std::cell::Cell::new(crate::jit::state::EXIT_HOT),
-            sites: sites.into_boxed_slice(),
+            sites_at: sites.as_ptr(),
+            sites,
             lazy: std::mem::take(&mut em.lazy).into_boxed_slice(),
             landings: Box::new([]),
             invalidated: std::cell::Cell::new(false),
@@ -604,6 +610,9 @@ fn compile_once<'gc>(
             }
             crate::jit::build::Dep::Table(t, _) => t.shape().depend(mc, region, groups),
         }
+    }
+    for d in &em.direct {
+        crate::jit::add_caller(ctx, region.protos[d.callee as usize], region, d.at, d.stub);
     }
     Ok(region)
 }

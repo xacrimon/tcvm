@@ -188,6 +188,10 @@ pub(crate) struct JitRuntime {
     pub(crate) enter: usize,
     pub(crate) jit_enter: usize,
     pub(crate) native_act: usize,
+    /// What a direct call's miss runs (`abi::known_miss`), and
+    /// `abi::ret_to_native` as a header holds it.
+    pub(crate) jit_enter_known: usize,
+    pub(crate) ret_bits: u64,
     /// Compiles that failed on a verifier or backend error, not a refusal
     /// (`Lua::jit_internal_errors`).
     #[cfg(feature = "tcvm-dev")]
@@ -230,6 +234,8 @@ impl JitRuntime {
             enter: crate::vm::ops::call::enter as *const () as usize,
             jit_enter: crate::jit::jit_enter as *const () as usize,
             native_act: crate::vm::native::native_act as *const () as usize,
+            jit_enter_known: crate::vm::ops::call::jit_enter_known as *const () as usize,
+            ret_bits: crate::vm::stack::ret_to_native_bits(),
             #[cfg(feature = "tcvm-dev")]
             internal_errors: Cell::new(0),
         };
@@ -362,11 +368,13 @@ pub(crate) struct JitState<'gc> {
     /// pcs whose entries were blacklisted or struck out.
     pub(crate) refused: Vec<u32>,
     pub(crate) age: u32,
-    /// The direct branches of compiled code to the prototype's known entry:
-    /// each region's, by its code offset, with a call's stub
-    /// (`Emitted::direct`), which `jit::set_fast` repoints as the fast entry
-    /// comes and goes.
-    pub(crate) callers: Vec<(crate::dmm::GcWeak<'gc, Region<'gc>>, u32, Option<u32>)>,
+    /// The function's entry for callers that know it (`Region::reg_entry`),
+    /// 0 for none.
+    pub(crate) reg_entry: usize,
+    /// The direct calls of the prototype: each region's, by the code offsets
+    /// of the `bl` and of its stub (`Emitted::direct`), which
+    /// `jit::set_fast` repoints as the entry comes and goes.
+    pub(crate) callers: Vec<(crate::dmm::GcWeak<'gc, Region<'gc>>, u32, u32)>,
 }
 
 pub(crate) type JitStateRef<'gc> = Gc<'gc, RefLock<JitState<'gc>>>;

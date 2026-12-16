@@ -138,6 +138,7 @@ impl Graph {
             | Op::StoreIdx
             | Op::Base
             | Op::Thread
+            | Op::Arg
             | Op::SlotLoad
             | Op::SlotStore
             | Op::Add
@@ -194,6 +195,7 @@ impl Graph {
             | Op::CallHelper
             | Op::Call
             | Op::CallEntry
+            | Op::CallDirect
             | Op::CallLevel
             | Op::Result
             | Op::CheckType

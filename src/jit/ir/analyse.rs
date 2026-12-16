@@ -361,6 +361,7 @@ impl Analysis {
                 | Op::StoreIdx
                 | Op::Base
                 | Op::Thread
+                | Op::Arg
                 | Op::SlotLoad
                 | Op::SlotStore
                 | Op::Add
@@ -417,6 +418,7 @@ impl Analysis {
                 | Op::CallHelper
                 | Op::Call
                 | Op::CallEntry
+                | Op::CallDirect
                 | Op::CallLevel
                 | Op::Result
                 | Op::IsType
@@ -526,6 +528,7 @@ impl Analysis {
                         | Op::StoreIdx
                         | Op::Base
                         | Op::Thread
+                        | Op::Arg
                         | Op::SlotLoad
                         | Op::SlotStore
                         | Op::Add
@@ -581,6 +584,7 @@ impl Analysis {
                         | Op::CallHelper
                         | Op::Call
                         | Op::CallEntry
+                        | Op::CallDirect
                         | Op::CallLevel
                         | Op::Result
                         | Op::CheckType

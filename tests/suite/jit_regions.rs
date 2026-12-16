@@ -6815,3 +6815,287 @@ fn methods_added_later_keep_the_others() {
         compiles_hot(src, false, hot, hot);
     }
 }
+
+/// Known callees of 0 to 12 parameters and vararg ones, with fewer, equal and
+/// more arguments and any number of results.
+#[test]
+fn known_calls_pass_any_argument_count() {
+    let src = "local function p0() return 'z' end
+        local function p1(a) return a end
+        local function p8(a, b, c, d, e, f, g, h) return a, h, b, g, (c or 0) + (d or 0) + (e or 0) + (f or 0) end
+        local function p9(a, b, c, d, e, f, g, h, i) return i, a, h end
+        local function p12(a, b, c, d, e, f, g, h, i, j, k, l) return tostring(a) .. tostring(h) .. tostring(i) .. tostring(l), k end
+        local function none(a) if a == 1 then return end return a end
+        local function va(...) return select('#', ...), ... end
+        local function join(...) local t = {...} for i = 1, select('#', ...) do t[i] = tostring(t[i]) end return table.concat(t, ',') end
+        local out = {}
+        local function run(n)
+          for i = 1, n do
+            local x = p0(i, i)
+            local y = p1()
+            local z = p1(i, 2, 3)
+            p1(i)
+            local a, b, c, d, e = p8(i, 2, 3, 4, 5, 6, 7, 8)
+            local f, g, h = p8(i, 2)
+            local j, k, l, m = p9(1, 2, 3, 4, 5, 6, 7, 8, i, 10)
+            local o, q = p9(i)
+            local r, s = p12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, i, 12)
+            local t, u = p12(i, 2, 3, 4, 5, 6, 7, 8, 9)
+            local v, w = none(1), none(i)
+            local aa, bb = va(i, nil)
+            out[i % 7 + 1] = join(x, y, z, a, b, c, d, e, f, g, h, j, k, l, m, o, q, r, s, t, u, v, w, aa, bb, p8(p9(i, 2, 3, 4, 5, 6, 7, 8, 9)))
+            out[8] = join(p1(va(i, i + 1)), p0(p1(i)), p8(va(i, 3)))
+          end
+        end
+        for k = 1, 40 do run(10) end
+        return table.concat(out, '\\n')";
+    let want = "z,nil,7,7,8,2,7,18,7,nil,2,7,1,8,nil,nil,7,18912,7,789nil,nil,nil,7,2,7,9,nil,7,nil,8\nz,nil,8,8,8,2,7,18,8,nil,2,8,1,8,nil,nil,8,18912,8,889nil,nil,nil,8,2,8,9,nil,8,nil,8\nz,nil,9,9,8,2,7,18,9,nil,2,9,1,8,nil,nil,9,18912,9,989nil,nil,nil,9,2,9,9,nil,9,nil,8\nz,nil,10,10,8,2,7,18,10,nil,2,10,1,8,nil,nil,10,18912,10,1089nil,nil,nil,10,2,10,9,nil,10,nil,8\nz,nil,4,4,8,2,7,18,4,nil,2,4,1,8,nil,nil,4,18912,4,489nil,nil,nil,4,2,4,9,nil,4,nil,8\nz,nil,5,5,8,2,7,18,5,nil,2,5,1,8,nil,nil,5,18912,5,589nil,nil,nil,5,2,5,9,nil,5,nil,8\nz,nil,6,6,8,2,7,18,6,nil,2,6,1,8,nil,nil,6,18912,6,689nil,nil,nil,6,2,6,9,nil,6,nil,8\n2,z,2,nil,10,nil,3";
+    assert_eq!(result(src, false), want);
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A site that sees one closure, another of its prototype, then other
+/// functions, a native and a callable table.
+#[test]
+fn a_call_site_follows_its_callees() {
+    let src = "local function mk(k) return function(a) return a + k end end
+        local one, two = mk(1), mk(2)
+        local function other(a) return a * 100 end
+        local function call(f, n) local s = 0 for i = 1, n do s = s + f(i) end return s end
+        local out = {}
+        for k = 1, 40 do out[1] = call(one, 10) end
+        for k = 1, 40 do out[2] = call(k % 2 == 0 and one or two, 10) end
+        for k = 1, 40 do out[3] = call(mk(k), 10) end
+        for k = 1, 40 do out[4] = call(other, 10) end
+        out[5] = call(math.abs, 10)
+        out[6] = call(setmetatable({}, {__call = function(_, x) return -x end}), 10)
+        for k = 1, 40 do out[7] = call(two, 10) end
+        return table.concat(out, ' ')";
+    let want = "65 65 455 5500 55 -55 75";
+    assert_eq!(result(src, false), want);
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A native where the site knows a prototype: the word compared with it is
+/// never a prototype's address.
+#[test]
+fn a_native_at_a_prototypes_site() {
+    let src = "local function mk(k) return function(a) return a + k end end
+        local function call(f, n) local s = 0 for i = 1, n do s = s + f(i) end return s end
+        local s = 0
+        for k = 1, 60 do s = s + call(mk(k), 10) end
+        for k = 1, 60 do s = s + call(math.abs, 10) + call(mk(k), 10) end
+        return tostring(s)";
+    let want = "46500";
+    assert_eq!(result(src, false), want);
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A callee compiled after its callers, recompiled and recursive through an
+/// old region's frames.
+#[test]
+fn direct_calls_follow_their_callee() {
+    let src = "local phase = 0
+        local C = {}
+        function C.f(a, b) if phase == 1 then return a .. b end return a + b end
+        local f = C.f
+        local function rec(n, a) if n == 0 then phase = a return f(1, 2) end return rec(n - 1, a) + f(n, 1) end
+        local out = {}
+        for k = 1, 60 do out[1] = rec(20, 0) end
+        out[2] = rec(30, 1)
+        for k = 1, 60 do out[3] = rec(20, k % 2) end
+        for k = 1, 60 do out[4] = rec(20, 0) end
+        return table.concat(out, ' ')";
+    let want = "233 4692 233 233";
+    assert_eq!(result(src, false), want);
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A known callee that cannot compile (it captures a register by reference),
+/// called through the caller's stub (`abi::known_miss`): its results, an
+/// error and a yield through it.
+#[test]
+fn a_direct_call_without_an_entry() {
+    let src = "local log = {}
+        local function cap(a, b, c)
+          local t = {a, b, c}
+          local function set() a = a + 1 end
+          set()
+          if b == 'err' then error('boom ' .. a) end
+          if b == 'yield' then c = coroutine.yield(a) end
+          return a, t[1], c
+        end
+        local function run(n, what)
+          local keep = {n, tostring(n)}
+          local s = 0
+          for i = 1, n do
+            local x, y, z = cap(i, what, i)
+            s = s + x + y + z + keep[1]
+          end
+          return s .. keep[2]
+        end
+        for k = 1, 20 do log[1] = run(20) end
+        for k = 1, 5 do log[2] = run(400) end
+        log[3] = tostring(select(2, pcall(run, 5, 'err'))):match('boom %d')
+        for k = 1, 5 do
+          local co = coroutine.wrap(function() return run(30, 'yield') end)
+          local v = co()
+          while type(v) == 'number' do v = co(v * 2) end
+          log[4] = v
+        end
+        return table.concat(log, ' ')";
+    let want = "105020 401000400 boom 2 285030";
+    assert_eq!(result(src, false), want);
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+    assert_eq!(result_under_gc_stress(src), want);
+}
+
+/// Parameters that came in registers, live across calls that collect.
+#[test]
+fn parameters_live_across_direct_calls() {
+    let src = "local function leaf(a, b, c) return {a, b, c} end
+        local function f(a, b, c, d)
+          local t = leaf(a, b)
+          local u = leaf(c, d, t)
+          local w = leaf(u, a .. 'x', b)
+          return #a + #w[2] + u[1][1] + t[2] + d
+        end
+        local s = 0
+        for k = 1, 60 do for i = 1, 20 do s = s + f(tostring(i), i, {i}, i * 2.5) end end
+        return string.format('%.1f', s)";
+    let want = "61620.0";
+    assert_eq!(result(src, false), want);
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+    assert_eq!(result_under_gc_stress(src), want);
+}
+
+/// Exits of a callee whose register parameters were never in their slots.
+#[test]
+fn a_callee_rebuilds_parameters_from_registers() {
+    let src = "local function g(a, b, c, d, e, f, h, i, j)
+          local x = a + b
+          return x + (c or 1) + #d + e.v + (f and 1 or 2) + h + i + j
+        end
+        local function run(n, a, o) local s = 0 for k = 1, n do s = s + g(a, k, nil, 'abc', o, false, 1, 2, 3) end return s end
+        local out = {}
+        local o = {v = 1}
+        for k = 1, 60 do out[1] = run(10, 1, o) end
+        out[2] = run(10, 1.5, o)
+        out[3] = run(10, '7', o)
+        out[4] = run(10, 2^31 | 0, {w = 2, v = 5})
+        out[5] = tostring(select(2, pcall(run, 10, {}, o))):match('attempt to perform arithmetic on a table value')
+        return table.concat(out, ' ')";
+    let want = "195 200.0 255 21474836705 attempt to perform arithmetic on a table value";
+    assert_eq!(result(src, false), want);
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Recursion by direct calls to a stack overflow, with and without a message
+/// handler, and in a fresh coroutine, whose stack grows under it.
+#[test]
+fn direct_recursion_overflows_and_recovers() {
+    let src = "local depth = 0
+        local function down(a, b) depth = a if b then return 1 + down(a + 1, b) end return a end
+        local function plain(n) if n == 0 then return 0 end return 1 + plain(n - 1) end
+        for k = 1, 60 do plain(20) down(1) end
+        local out = {}
+        for k = 1, 3 do
+          local ok, e = pcall(down, 1, true)
+          out[#out + 1] = tostring(ok) .. ' ' .. tostring(e):match('stack overflow') .. ' ' .. tostring(depth > 1000)
+        end
+        local ok, e = xpcall(down, function(m) return m:match('stack overflow') .. plain(5) end, 1, true)
+        out[#out + 1] = tostring(ok) .. ' ' .. e
+        local co = coroutine.wrap(function() return plain(3000) end)
+        out[#out + 1] = co() .. ' ' .. plain(5000)
+        return table.concat(out, '\\n')";
+    let want = "false stack overflow true\nfalse stack overflow true\nfalse stack overflow true\nfalse stack overflow5\n3000 5000";
+    assert_eq!(result(src, false), want);
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+    // Past the native stack's budget before the value stack's.
+    assert_eq!(result_on_small_stacks(src), want);
+}
+
+/// A register entry's miss (the stack to grow) with missing arguments, more
+/// parameters than registers among them.
+#[test]
+fn a_register_entry_miss_keeps_its_parameters() {
+    let src = "local function deep(n, a, b, c, d, e, f, g, h, i, j)
+          if n == 0 then return tostring(a) .. tostring(h) .. tostring(j) end
+          return (deep(n - 1, a))
+        end
+        local function wide(n, x)
+          local a, b, c, d, e, f, g, h = n, n, n, n, n, n, n, n
+          if n == 0 then return tostring(x) end
+          local r = wide(n - 1)
+          return r .. (a + b + c + d + e + f + g + h == 8 * n and '' or '!')
+        end
+        local s
+        for k = 1, 60 do s = deep(10, k) .. wide(10, k) end
+        for k = 1, 5 do
+          s = s .. ' ' .. coroutine.wrap(function() return deep(2500, k) .. wide(2000, k) end)()
+        end
+        return s";
+    let want = "60nilnilnil 1nilnilnil 2nilnilnil 3nilnilnil 4nilnilnil 5nilnilnil";
+    assert_eq!(result(src, false), want);
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+    // Past the native stack's budget before the value stack's.
+    assert_eq!(result_on_small_stacks(src), want);
+}
+
+/// A module's function and a method redefined while a loop calls them.
+#[test]
+fn a_function_redefined_under_direct_calls() {
+    let src = "local M = {}
+        function M.f(a) return a + 1 end
+        local C = {} C.__index = C
+        function C:get(k) return self.x + k end
+        local o = setmetatable({x = 10}, C)
+        local function poke(i, at) if i == at then M.f = function(a) return a * 2 end C.get = function(self, k) return -k end end end
+        local function run(n, at) local s = 0 for i = 1, n do poke(i, at) s = s + M.f(i) + o:get(i) end return s end
+        local out = {}
+        for k = 1, 60 do out[1] = run(10, 0) end
+        out[2] = run(100, 50)
+        for k = 1, 60 do out[3] = run(10, 0) end
+        return table.concat(out, ' ')";
+    let want = "220 6814 55";
+    assert_eq!(result(src, false), want);
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// `src`'s string result compiled at the second count, on native stacks
+/// that leave compiled code little past the headroom for natives.
+fn result_on_small_stacks(src: &str) -> String {
+    let mut lua = Lua::new();
+    lua.set_stack_size(320 * 1024);
+    lua.set_jit_hot(2, 2);
+    lua.set_jit_inline(false);
+    lua.load_all();
+    let ex = start_on(&mut lua, src);
+    lua.finish(&ex)
+        .unwrap_or_else(|e| panic!("{src:?} failed: {e:?}"));
+    assert_eq!(lua.jit_internal_errors(), 0, "{src}");
+    lua.enter(|ctx| {
+        let v: Value = ctx.fetch(&ex).take_result(ctx).expect("one result");
+        String::from_utf8_lossy(v.get_string().expect("a string result").as_bytes()).into_owned()
+    })
+}

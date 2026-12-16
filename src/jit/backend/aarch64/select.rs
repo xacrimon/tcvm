@@ -6,6 +6,7 @@
 //! the pool.
 
 use crate::env::value::{PAYLOAD_MASK, SMALL_INT, Value};
+use crate::jit::backend::aarch64::abi::REG_ARGS;
 use crate::jit::backend::aarch64::asm::{Cond, logical_imm};
 use crate::jit::backend::aarch64::inst::{MOp, ROWS, Sz};
 use crate::jit::backend::emit::{Call, Exit, Selected, SiteRep, Src};
@@ -15,6 +16,7 @@ use crate::jit::bug;
 use crate::jit::compile::Bail;
 use crate::jit::ir::fields::Field;
 use crate::jit::ir::ops::{Cc, ExitKind, ExitTag, Heaps, Helper, Op};
+use crate::jit::ir::sites::{Known, Sites};
 use crate::jit::ir::types::Rep;
 use crate::jit::ir::{BLAME, Block, BlockFlags, Graph, HOME, Pool, Val};
 use crate::jit::region::SRep;
@@ -93,23 +95,33 @@ pub(crate) struct Select {
     args: Vec<VReg>,
     /// The frame slots the region stores to.
     stored: Vec<bool>,
+    /// The registers of the parameters the region reads (`Op::Arg`).
+    params: [u32; REG_ARGS as usize],
     bail: Option<Bail>,
 }
 
 struct Sel<'a> {
     g: &'a Graph,
     pool: &'a Pool,
+    sites: &'a Sites,
     s: &'a mut Select,
     out: &'a mut Selected,
 }
 
 impl Select {
-    pub(crate) fn run(&mut self, g: &Graph, pool: &Pool, out: &mut Selected) -> Result<(), Bail> {
+    pub(crate) fn run(
+        &mut self,
+        g: &Graph,
+        pool: &Pool,
+        sites: &Sites,
+        out: &mut Selected,
+    ) -> Result<(), Bail> {
         out.layout.of(g);
         out.vcode.clear();
         out.exits.clear();
         out.entries.clear();
         out.calls.clear();
+        out.direct.clear();
         out.homes.clear();
         out.site_reps.clear();
         self.vreg.clear();
@@ -118,6 +130,7 @@ impl Select {
         self.args.clear();
         self.blocks.clear();
         self.bail = None;
+        self.params = [NONE; REG_ARGS as usize];
         self.stored.clear();
         self.stored.resize(256, false);
         for i in &g.insts {
@@ -129,7 +142,7 @@ impl Select {
                 // A callee writes the slots from its header up, and the
                 // collector clears those below that its site does not keep:
                 // no value is made again from its slot.
-                Op::CallEntry | Op::CallLevel => self.stored.fill(true),
+                Op::CallEntry | Op::CallDirect | Op::CallLevel => self.stored.fill(true),
                 _ => {}
             }
         }
@@ -138,6 +151,7 @@ impl Select {
         let mut sel = Sel {
             g,
             pool,
+            sites,
             s: self,
             out,
         };
@@ -502,6 +516,12 @@ impl Sel<'_> {
                 self.out.vcode.remat[d.vreg()] = Remat::Int(k);
                 self.const_op(MOp::MovImm, MOp::MovWide, Sz::X, k, &[d]);
             }
+            // Defined by the frame's opening.
+            Arg => {
+                if let Some(d) = self.def(v) {
+                    self.s.params[i.aux as usize] = d.vreg() as u32;
+                }
+            }
             SlotLoad => {
                 let Some(d) = self.def(v) else { return };
                 // A slot nothing stores to keeps the value: it is read
@@ -627,7 +647,7 @@ impl Sel<'_> {
             }
             // Defined by its call.
             Result => {}
-            CallEntry | CallLevel => self.call(v),
+            CallEntry | CallDirect | CallLevel => self.call(v),
             CallHelper => {
                 // The list: the result if anything reads it, then the
                 // operands, which the row fixes to the argument registers.
@@ -695,9 +715,9 @@ impl Sel<'_> {
 
     /// The machine blocks, forward, from what was selected backward.
     /// A Lua call: its three results pinned, then the count (and for a
-    /// level's call the header's address); what lives across it the
-    /// allocator finds (`site_reps`). `BASE` is the callee's around a fast
-    /// entry's call.
+    /// level's call the header's address), or a known callee's first
+    /// parameters; what lives across it the allocator finds (`site_reps`).
+    /// `BASE` is the callee's around the call but for a level's.
     fn call(&mut self, v: Val) {
         let i = *self.g.inst(v);
         let level = i.op == Op::CallLevel;
@@ -722,21 +742,39 @@ impl Sel<'_> {
             .vcode
             .pool
             .extend(results.iter().map(|d| d.vreg() as u32));
-        let (count, other) = if level { (i.a, i.b) } else { (i.b, i.a) };
-        let count = self.reg(Val(count));
-        self.out.vcode.pool.push(count.vreg() as u32);
-        if level {
-            let hdr = self.reg(Val(other));
-            self.out.vcode.pool.push(hdr.vreg() as u32);
+        let g = self.g;
+        let uses: &[u32] = match i.op {
+            Op::CallEntry => &[i.b],
+            Op::CallLevel => &[i.a, i.b],
+            _ => g.run(i.a, i.b),
+        };
+        for &x in uses {
+            let x = self.reg(Val(x));
+            self.out.vcode.pool.push(x.vreg() as u32);
         }
         let len = self.out.vcode.pool.len() as u32 - start;
-        let off = 8 * (i.aux as u32 + crate::vm::frame::HDR as u32);
-        if level {
-            self.push(MOp::CallLevel, Sz::X, Cond::Eq, &[], &[start, len]);
-        } else {
+        let hdr = match i.op {
+            Op::CallDirect => self.sites.calls[i.aux as usize].a,
+            _ => i.aux as u8,
+        };
+        let off = 8 * (hdr as u32 + crate::vm::frame::HDR as u32);
+        if !level {
             self.imm_op(MOp::SubBase, Sz::X, off, &[]);
-            let entry = self.reg(Val(other));
-            self.push(MOp::CallEntry, Sz::X, Cond::Eq, &[entry], &[start, len]);
+        }
+        match i.op {
+            Op::CallEntry => {
+                let entry = self.reg(Val(i.a));
+                self.push(MOp::CallEntry, Sz::X, Cond::Eq, &[entry], &[start, len]);
+            }
+            Op::CallDirect => {
+                let Known::Lua(k) = self.sites.calls[i.aux as usize].known else {
+                    bug!("a direct call of no known function");
+                };
+                let at = self.out.direct.len() as u32;
+                self.out.direct.push(k.index);
+                self.push(MOp::CallDirect, Sz::X, Cond::Eq, &[], &[at, start, len]);
+            }
+            _ => self.push(MOp::CallLevel, Sz::X, Cond::Eq, &[], &[start, len]),
         }
         self.s.insts.last_mut().unwrap().n = 3;
         let inst = self.s.insts.len() as u32 - 1;
@@ -752,7 +790,7 @@ impl Sel<'_> {
         }
         self.out.calls.push(Call {
             inst,
-            hdr: i.aux as u8,
+            hdr,
             pc,
             level,
             homes: (at, self.out.homes.len() as u32),
@@ -809,12 +847,24 @@ impl Sel<'_> {
             let d = g.block(b);
             let start = self.out.vcode.insts.len() as u32;
             if pos == 0 {
+                // Every parameter's register, one nothing reads included.
+                let start = self.out.vcode.pool.len() as u32;
+                if self.s.params.iter().any(|&p| p != NONE) {
+                    for p in self.s.params {
+                        let p = match p {
+                            NONE => self.out.vcode.new_vreg(RegClass::Int).vreg() as u32,
+                            p => p,
+                        };
+                        self.out.vcode.pool.push(p);
+                    }
+                }
+                let len = self.out.vcode.pool.len() as u32 - start;
                 self.out.vcode.push(MInst {
                     op: MOp::Entry as u8,
                     sz: Sz::X as u8,
                     cc: 0,
-                    n: 0,
-                    ops: [0; 3],
+                    n: len as u8,
+                    ops: [start, len, 0],
                 });
             }
             let (at, end, args, nargs) = self.s.blocks[pos];

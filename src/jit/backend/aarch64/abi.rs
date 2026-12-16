@@ -369,6 +369,65 @@ pub(crate) unsafe extern "C" fn call_miss() {
     )
 }
 
+/// A direct call whose callee has no register entry (its site stub): x16 the
+/// caller's region and above it the site's index, `BASE` the callee's, word 0
+/// its closure, x30 the call's return address. The parameters go from their
+/// registers to their slots, and the call on in a level, as `call_miss`'s,
+/// running `jit_enter_known`.
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn known_miss() {
+    core::arch::naked_asm!(
+        "ldur x9, [x22, #-32]",
+        "ldrb w20, [x9, #{params}]",
+        "cmp w20, #{regs}",
+        "mov w10, #{regs}",
+        "csel w10, w20, w10, lo",
+        // The last `w10` of the stores.
+        "adr x11, 1f",
+        "sub x11, x11, x10, lsl #2",
+        "br x11",
+        "str x7, [x22, #56]",
+        "str x6, [x22, #48]",
+        "str x5, [x22, #40]",
+        "str x4, [x22, #32]",
+        "str x3, [x22, #24]",
+        "str x2, [x22, #16]",
+        "str x1, [x22, #8]",
+        "str x0, [x22]",
+        "1:",
+        "lsr x9, x16, #48",
+        "and x10, x16, #{ptr_mask}",
+        "ldr x10, [x10, #{sites}]",
+        "mov w11, #{site}",
+        "madd x10, x9, x11, x10",
+        // Words 1 to 3: back to x30, the caller's base, its pc.
+        "ldr x23, [x25, #{record}]",
+        "ldr x23, [x23, #{rt_of_level}]",
+        "sub x21, x22, #32",
+        "ldrh w9, [x10, #{hdr}]",
+        "sub x9, x21, x9, lsl #3",
+        "ldr x11, [x23, #{ret}]",
+        "stp x11, x9, [x21, #8]",
+        "ldr x11, [x10, #{pc_after}]",
+        "str x11, [x21, #24]",
+        "mov x17, x22",
+        "ldr x16, [x23, #{enter}]",
+        "b {jit_level}",
+        params = const crate::jit::layout::FN_NUM_PARAMS,
+        regs = const REG_ARGS,
+        ptr_mask = const PTR_MASK,
+        sites = const crate::jit::region::layout::SITES_AT,
+        site = const size_of::<crate::jit::region::Site>(),
+        hdr = const std::mem::offset_of!(crate::jit::region::Site, hdr),
+        pc_after = const std::mem::offset_of!(crate::jit::region::Site, pc_after),
+        record = const crate::jit::layout::RECORD,
+        rt_of_level = const RT_OF_LEVEL,
+        ret = const crate::jit::layout::RET_BITS,
+        enter = const crate::jit::layout::ENTER_KNOWN,
+        jit_level = sym jit_level,
+    )
+}
+
 /// `CallLevel`: the call whose header compiled code wrote, at x21 with the
 /// count in x20, run by `enter` in a level that returns to x30, `BASE` the
 /// caller's throughout.

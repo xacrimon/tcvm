@@ -610,6 +610,7 @@ impl Emitter {
             | Op::StoreIdx
             | Op::Base
             | Op::Thread
+            | Op::Arg
             | Op::SlotLoad
             | Op::SlotStore
             | Op::Add
@@ -665,6 +666,7 @@ impl Emitter {
             | Op::Ret
             | Op::CallHelper
             | Op::CallEntry
+            | Op::CallDirect
             | Op::CallLevel
             | Op::Result => self.append(i),
         }
@@ -678,9 +680,13 @@ impl Emitter {
         match i.op {
             Op::LazyExit if !self.lazy_due => return Val::NONE,
             Op::LazyExit => self.lazy_due = false,
-            Op::Call | Op::CallEntry | Op::CallLevel | Op::SetField | Op::SetIndex | Op::Len => {
-                self.lazy_due = true
-            }
+            Op::Call
+            | Op::CallEntry
+            | Op::CallDirect
+            | Op::CallLevel
+            | Op::SetField
+            | Op::SetIndex
+            | Op::Len => self.lazy_due = true,
             Op::CallHelper => {
                 let tables = Heaps::FIELD | Heaps::ARR | Heaps::LOOKUP;
                 if Helper::of(i.aux).info().writes.intersects(tables) {
@@ -782,6 +788,7 @@ impl Emitter {
             | Op::StoreIdx
             | Op::Base
             | Op::Thread
+            | Op::Arg
             | Op::SlotLoad
             | Op::SlotStore
             | Op::Add
@@ -836,6 +843,7 @@ impl Emitter {
             | Op::CallHelper
             | Op::Call
             | Op::CallEntry
+            | Op::CallDirect
             | Op::CallLevel
             | Op::Result
             | Op::IsType

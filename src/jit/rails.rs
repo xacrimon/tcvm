@@ -9,7 +9,7 @@ fn words(s: &str) -> Vec<&str> {
 }
 
 const OPS_BOTH: &str = "\
-    K32 K64 KF64 KObj Load Store LoadIdx StoreIdx Base Thread SlotLoad SlotStore \
+    K32 K64 KF64 KObj Load Store LoadIdx StoreIdx Base Thread Arg SlotLoad SlotStore \
     Add Sub Mul And Or Xor Not Neg Shl Shr Sar SDiv UDiv ZExt32 SExt32 \
     Trunc32 Cmp Select AddOvf SubOvf MulOvf NegOvf FAdd FSub FMul FDiv FNeg \
     FAbs FSqrt FFloor FCeil FCmp IToF LToF FToI FToL BoxI32 BoxF64 BoxPtr \
@@ -20,7 +20,7 @@ const OPS_HIGH: &str = "\
     FToIExact FToLExact LToI AbsOvf FIDiv FMod Barrier NewTable GcCheck Arith Unm Compare Truthy \
     GetIndex SetIndex GetField SetField Concat Len ForStart ForStep ForLimit ForSkip \
     ForMore ForNext";
-const OPS_LOW: &str = "CallEntry CallLevel";
+const OPS_LOW: &str = "CallEntry CallDirect CallLevel";
 
 #[test]
 fn ir_ops_are_the_listed_ones() {
@@ -67,7 +67,7 @@ mod aarch64 {
         OrrRR AndImm AndWide OrrImm OrrWide TstImm TstWide AddRR SubRR MulRR \
         AddImm SubImm AddsRR SubsRR AddsImm SubsImm CmpRR CmpImm CmnImm CmpSxtw \
         Fcmp LslRR LsrRR AsrRR LslImm LsrImm AsrImm Smull Scvtf Fcvtzs FmovToGpr FmovFromGpr FAdd FSub \
-        FMul FDiv B BCond BCondExit BExit LazyExit Call CallCold CallEntry CallLevel AddBase SubBase Ret";
+        FMul FDiv B BCond BCondExit BExit LazyExit Call CallCold CallEntry CallDirect CallLevel AddBase SubBase Ret";
 
     #[test]
     fn machine_opcodes_are_the_listed_ones() {

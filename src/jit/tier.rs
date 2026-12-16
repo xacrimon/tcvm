@@ -544,7 +544,7 @@ fn install<'gc>(
     st.compiles += 1;
     write_code(closure, at, jw);
     if !region.fast_entry.is_null() {
-        set_fast(ctx, &closure.proto, &mut st, region.fast_entry as usize);
+        set_fast(ctx, &closure.proto, &mut st, Some(&region));
     }
     if st.entries.len() > MAX_ENTRIES {
         // A loop entry inside another live entry's loop, whose region covers it
@@ -577,35 +577,42 @@ fn install<'gc>(
     Some(region.entry)
 }
 
-/// Set the prototype's fast entry (0 for none) and point the direct calls
-/// of it there (`direct_target`); `st` is its state.
-fn set_fast<'gc>(ctx: Context<'gc>, proto: &Prototype<'gc>, st: &mut JitState<'gc>, entry: usize) {
-    proto.jit_fast.set(entry);
-    st.callers
-        .retain(|&(r, off, stub)| match r.upgrade(ctx.mutation()) {
-            Some(r) => {
-                let target = direct_target(entry, stub.is_some(), proto.num_params);
-                match (stub, target) {
-                    (Some(_), Some(t)) => r.code.patch_call(off as usize, t),
-                    // Not a call that misses: nothing is pushed for the
-                    // return predictor, and no site lookup runs.
-                    (Some(s), None) => r.code.patch_jump(off as usize, s as usize),
-                    (None, t) => r
-                        .code
-                        .repoint_branch(off as usize, t.unwrap_or(tail_miss())),
-                }
-                true
-            }
-            None => false,
-        });
+/// Set the prototype's entries for Lua callers to `region`'s, or to none, and
+/// point the direct calls of it there; `st` is its state.
+fn set_fast<'gc>(
+    ctx: Context<'gc>,
+    proto: &Prototype<'gc>,
+    st: &mut JitState<'gc>,
+    region: Option<&Region<'gc>>,
+) {
+    (proto.jit_fast).set(region.map_or(0, |r| r.fast_entry as usize));
+    st.reg_entry = region.map_or(0, |r| r.reg_entry as usize);
+    let entry = st.reg_entry;
+    (st.callers).retain(|&(r, at, stub)| match r.upgrade(ctx.mutation()) {
+        Some(r) => {
+            r.call_at(at, stub, entry);
+            true
+        }
+        None => false,
+    });
 }
 
-/// The known entry (the target's `known_offset`) of a prototype of
-/// `nparams` parameters whose fast entry is `fast`, none without one.
-pub(crate) fn direct_target(fast: usize, regs: bool, nparams: u8) -> Option<usize> {
-    // No known entries until direct calls (step 4c) register callers.
-    let _ = (fast, regs, nparams);
-    None
+/// Register region `r`'s direct call of `proto`, its `bl` at code offset `at`
+/// and its stub at `stub`, and point it at the entry there is.
+pub(crate) fn add_caller<'gc>(
+    ctx: Context<'gc>,
+    proto: Gc<'gc, Prototype<'gc>>,
+    r: Gc<'gc, Region<'gc>>,
+    at: u32,
+    stub: u32,
+) {
+    let mc = ctx.mutation();
+    let state = jit_state(mc, proto);
+    let mut st = state.borrow_mut(mc);
+    st.callers.push((Gc::downgrade(r), at, stub));
+    if st.reg_entry != 0 {
+        r.call_at(at, stub, st.reg_entry);
+    }
 }
 
 /// Where a direct tail call branches while its callee has no fast entry.
@@ -650,7 +657,7 @@ pub(super) fn retire_entry<'gc>(
 ) {
     write_code(closure, e.pc, e.original);
     if e.pc == 0 {
-        set_fast(ctx, &closure.proto, st, 0);
+        set_fast(ctx, &closure.proto, st, None);
     }
     for &pc in &e.back_edges {
         let mut i = unsafe { *closure.code.add(pc as usize) };
@@ -1193,7 +1200,7 @@ fn request_recompile<'gc>(
         ctx.jit().set_slot(e.slot, jit_settle as *const u8);
         // Compiled callers come through `enter` to the recompile too.
         if e.pc == 0 {
-            set_fast(ctx, &closure.proto, &mut st, 0);
+            set_fast(ctx, &closure.proto, &mut st, None);
         }
     }
 }
@@ -1291,7 +1298,7 @@ fn recompile<'gc>(
             st.compiles += 1;
             ctx.jit().set_slot(slot, region.entry);
             if !region.fast_entry.is_null() {
-                set_fast(ctx, &closure.proto, &mut st, region.fast_entry as usize);
+                set_fast(ctx, &closure.proto, &mut st, Some(&region));
             }
             stat(ctx, || "jit recompiled".into());
             log(ctx, || {

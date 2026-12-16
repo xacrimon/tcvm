@@ -9,7 +9,7 @@
 //! - `target::lower`: `lower::Select` for `lower::Lower`, and `Isel`, its
 //!   state.
 //! - `target::emit`: `emit` (a lowered, allocated region to `emit::Emitted`),
-//!   `trampoline`, `known_offset`.
+//!   `trampoline`.
 //! - `target::types`: `test_words`, the words its type tests compare with.
 //! - `target::asm`: `Asm`, with `max_len` and `finish`.
 //! - `target::abi`: the allocator's registers (`ra_env`, `allocatable`), the

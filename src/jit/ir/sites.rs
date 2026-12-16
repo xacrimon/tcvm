@@ -171,15 +171,36 @@ pub(crate) struct FieldSite {
 }
 
 /// A call (`Op::Call`): the header's slot, the bytecode's argument and
-/// result counts (0 for up to `top`), and its pc; for a callee the builder
-/// guarded as one native, its cell, else zero.
+/// result counts (0 for up to `top`), its pc, and what the builder knows of
+/// the callee.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CallSite {
     pub(crate) a: u8,
     pub(crate) b: u8,
     pub(crate) c: u8,
     pub(crate) pc: u32,
-    pub(crate) native_cell: u64,
+    pub(crate) known: Known,
+}
+
+/// A call's callee, constant or guarded.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Known {
+    None,
+    /// A native, by its cell.
+    Native(u64),
+    Lua(KnownLua),
+}
+
+/// A closure of one prototype: its cell, or zero where only the prototype
+/// is known.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KnownLua {
+    pub(crate) cell: u64,
+    /// The prototype, and its index in `Region::protos`.
+    pub(crate) proto: u64,
+    pub(crate) index: u32,
+    pub(crate) params: u8,
+    pub(crate) vararg: bool,
 }
 
 /// What a slot's value is where a nil there asks the class's `__index`.

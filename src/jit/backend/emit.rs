@@ -42,6 +42,8 @@ pub(crate) struct Selected {
     pub(crate) entries: Vec<(u8, SRep, Src)>,
     pub(crate) layout: Layout,
     pub(crate) calls: Vec<Call>,
+    /// Per `CallDirect`, its callee (`KnownLua::index`).
+    pub(crate) direct: Vec<u32>,
     /// The calls' homes, by runs (`Call`).
     pub(crate) homes: Vec<u8>,
     /// Per register, what its value is in a site map, for a region with
@@ -65,7 +67,7 @@ pub(crate) enum SiteRep {
     Derived,
 }
 
-/// A Lua call of the code (`CallEntry`, `CallLevel`): what its site record
+/// A Lua call of the code (`CallEntry`, `CallDirect`, `CallLevel`): what its site record
 /// is made of beside what the allocator finds live across it.
 pub(crate) struct Call {
     pub(crate) inst: u32,
@@ -85,6 +87,7 @@ impl Default for Selected {
             entries: Vec::new(),
             layout: Layout::default(),
             calls: Vec::new(),
+            direct: Vec::new(),
             homes: Vec::new(),
             site_reps: Vec::new(),
             lazy: false,
@@ -118,10 +121,21 @@ pub(crate) struct Emitted {
     pub(crate) exits: Vec<ExitOut>,
     /// A function region's fast entry (`Region::fast_entry`).
     pub(crate) fast_entry: Option<u32>,
+    /// Its register entry (`Region::reg_entry`).
+    pub(crate) reg_entry: Option<u32>,
+    pub(crate) direct: Vec<DirectOut>,
     pub(crate) sites: Vec<SiteOut>,
     /// What `Region::invalidate` patches: (patch point, target), code
     /// offsets; the entries' first.
     pub(crate) lazy: Vec<(u32, u32)>,
+}
+
+/// A direct call's `bl`, and its stub, which it calls while the callee
+/// (`KnownLua::index`) has no register entry: code offsets.
+pub(crate) struct DirectOut {
+    pub(crate) at: u32,
+    pub(crate) stub: u32,
+    pub(crate) callee: u32,
 }
 
 /// A call's site after allocation: its return address's offset, and its

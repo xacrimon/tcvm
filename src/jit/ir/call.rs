@@ -1,149 +1,233 @@
-//! A call's rewrite (section 4.5): the arguments to their slots, then the
-//! callee's fast entry where it is a Lua function of fixed arity with one,
-//! the native adapter (`abi::native_adapter`) where it is a native, else a
+//! A call's rewrite (section 4.5). A known Lua callee of fixed arity is
+//! called at its register entry, its first parameters in registers. Any
+//! other callee has its arguments in its slots: a native is called through
+//! its adapter (`abi::native_adapter`), a Lua function of fixed arity at its
+//! prototype's fast entry where there is one, and everything else by a
 //! level's call of the header (`vm::ops::call::enter`), which takes any
 //! callee. Each gives the first result, the count and the results pointer
 //! (`Op::Result`).
 
-use super::emit::Emitter;
+use super::emit::{Emitter, Join};
 use super::fields::Field;
 use super::ops::{Cc, Op};
+use super::sites::{CallSite, Known, KnownLua};
 use super::types::{Rep, TypeSet};
 use super::{Inst, Val};
+use crate::env::value::Value;
 use crate::instruction::Instruction;
+use crate::jit::backend::target::abi;
 use crate::vm::frame::HDR;
+
+/// What a call's paths share.
+#[derive(Clone, Copy)]
+struct Parts {
+    site: CallSite,
+    base: Val,
+    /// The argument count.
+    count: Val,
+    fs: Val,
+}
+
+impl Parts {
+    /// The header's slot.
+    fn a(&self) -> u32 {
+        self.site.a as u32
+    }
+
+    /// Whether the readers take all three results, not the first alone.
+    fn all(&self) -> bool {
+        self.site.c == 0 || self.site.c > 2
+    }
+}
 
 impl Emitter {
     pub(super) fn call_rewrite(&mut self, i: &Inst) -> Val {
         let site = self.sites.calls[i.aux as usize];
         let fs = Val(i.c);
         let run: Vec<Val> = self.g.run(i.a, i.b).iter().map(|&x| Val(x)).collect();
-        let (callee, args) = (run[0], &run[1..]);
+        let callee = run[0];
+        let args = &run[1..];
+        let cell = match site.known {
+            Known::None => Val::NONE,
+            // Known by its prototype: the pointer the builder's check gave.
+            Known::Lua(KnownLua { cell: 0, .. }) => self.unboxed(callee, TypeSet::FUN),
+            Known::Native(c) | Known::Lua(KnownLua { cell: c, .. }) => self.k64(Rep::Ptr, c),
+        };
         let a = site.a as u32;
-        for (k, &v) in args.iter().enumerate() {
-            self.emit(
-                Op::SlotStore,
-                Rep::None,
-                (a + 4 + k as u32) as u16,
-                v.0,
-                0,
-                0,
-            );
-        }
         let base = self.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
+        if let Known::Lua(k) = site.known
+            && !k.vararg
+            && site.b != 0
+            // A missing parameter past the frame's window is the fast
+            // entry's to fill.
+            && (k.params <= abi::REG_ARGS
+                || args.len() >= k.params as usize
+                || a + HDR as u32 + k.params as u32 <= self.slots)
+        {
+            let count = Val::NONE;
+            let p = Parts {
+                site,
+                base,
+                count,
+                fs,
+            };
+            let r = self.call_direct(&p, i.aux, k, cell, args);
+            self.results.push(r);
+            return r[0];
+        }
+        for (k, &v) in args.iter().enumerate() {
+            let slot = a + HDR as u32 + k as u32;
+            self.emit(Op::SlotStore, Rep::None, slot as u16, v.0, 0, 0);
+        }
         let count = if site.b != 0 {
             self.k64(Rep::I64, site.b as u64 - 1)
         } else {
             self.count_to_top(base, a + HDR as u32)
         };
-        // The results this call's readers take: the first alone, or all three.
-        let all = site.c == 0 || site.c > 2;
-        // Every native's entry is the adapter.
-        let adapter = crate::jit::backend::target::abi::native_adapter as *const () as u64;
-        // A native the builder guarded: its cell is a constant.
-        if site.native_cell != 0 {
-            let cell = self.k64(Rep::Ptr, site.native_cell);
-            self.emit(
-                Op::Store,
-                Rep::None,
-                Field::HdrCell as u16,
-                base.0,
-                cell.0,
-                a,
-            );
-            let entry = self.k64(Rep::Ptr, adapter);
-            let t = self.emit(Op::CallEntry, Rep::Val, a as u16, entry.0, count.0, fs.0);
-            let [first, n, at] = self.results(t, all);
-            self.results.push([first, n, at]);
-            return first;
-        }
+        let p = Parts {
+            site,
+            base,
+            count,
+            fs,
+        };
         let mut on = self.new_join::<3>();
         // Every test that fails goes to one level's call.
         let mut slow = self.new_join::<0>();
-        let is_fn = self.emit(Op::IsType, Rep::B1, TypeSet::FUN.bits(), callee.0, 0, 0);
-        let fun = self.fork_or_leave(is_fn, false, &mut slow, []);
-        if self.arm(fun) {
-            let f = self.proved(is_fn, true, callee, TypeSet::FUN);
-            let p = self.unboxed(f, TypeSet::FUN);
-            // Word 0 for either arm; the level's call writes it again.
-            self.emit(Op::Store, Rep::None, Field::HdrCell as u16, base.0, p.0, a);
-            let kind = self.load(Field::FnKind, p, 0);
-            let zero = self.k32(Rep::I32, 0);
-            let fixed = self.cmp(Op::Cmp, Cc::Eq, kind, zero);
-            let (lua, other) = self.fork(fixed, false, false);
-            if self.arm(lua) {
-                let proto = self.load(Field::FnProto, p, 0);
-                let entry = self.load(Field::ProtoFast, proto, 0);
-                let null = self.k64(Rep::I64, 0);
-                let has = self.cmp(Op::Cmp, Cc::Ne, entry, null);
-                let fast = self.fork_or_leave(has, false, &mut slow, []);
-                if self.arm(fast) {
-                    let flags = self.k64(Rep::I64, 0);
-                    self.emit(
-                        Op::Store,
-                        Rep::None,
-                        Field::HdrRet as u16,
-                        base.0,
-                        flags.0,
-                        a,
-                    );
-                    let t = self.emit(Op::CallEntry, Rep::Val, a as u16, entry.0, count.0, fs.0);
-                    let r = self.results(t, all);
-                    self.leave(&mut on, r);
-                }
+        match site.known {
+            Known::Native(_) => {
+                self.header(&p, Field::HdrCell, cell);
+                let r = self.call_native(&p);
+                self.results.push(r);
+                return r[0];
             }
-            if self.arm(other) {
-                // A vararg Lua function (1) goes to the level; a native, whose
-                // byte is its niche, to its entry. Word 1 is the adapter's.
-                let one = self.k32(Rep::I32, 1);
-                let native = self.cmp(Op::Cmp, Cc::Ne, kind, one);
-                let n = self.fork_or_leave(native, false, &mut slow, []);
-                if self.arm(n) {
-                    let entry = self.k64(Rep::Ptr, adapter);
-                    let t = self.emit(Op::CallEntry, Rep::Val, a as u16, entry.0, count.0, fs.0);
-                    let r = self.results(t, all);
-                    self.leave(&mut on, r);
-                }
+            Known::Lua(k) if !k.vararg => {
+                self.header(&p, Field::HdrCell, cell);
+                let proto = self.k64(Rep::Ptr, k.proto);
+                self.call_fast(&p, proto, &mut on, &mut slow);
             }
+            Known::Lua(_) => self.leave(&mut slow, []),
+            Known::None => self.call_unknown(&p, callee, &mut on, &mut slow),
         }
         // Whatever the fast path does not take: a level's call of the header.
         if self.join(slow).is_some() {
             self.emit(Op::SlotStore, Rep::None, a as u16, callee.0, 0, 0);
-            let ret = crate::jit::backend::target::abi::ret_to_native;
-            let ret = self.k64(Rep::I64, crate::vm::abi::handler_bits(ret));
-            self.emit(Op::Store, Rep::None, Field::HdrRet as u16, base.0, ret.0, a);
-            self.emit(
-                Op::Store,
-                Rep::None,
-                Field::HdrCaller as u16,
-                base.0,
-                base.0,
-                a,
-            );
+            let ret = self.k64(Rep::I64, crate::vm::abi::handler_bits(abi::ret_to_native));
+            self.header(&p, Field::HdrRet, ret);
+            self.header(&p, Field::HdrCaller, base);
             let after = self.code + (site.pc as u64 + 1) * size_of::<Instruction>() as u64;
             let after = self.k64(Rep::I64, after);
-            self.emit(
-                Op::Store,
-                Rep::None,
-                Field::HdrPc as u16,
-                base.0,
-                after.0,
-                a,
-            );
+            self.header(&p, Field::HdrPc, after);
             let k = self.k64(Rep::I64, 8 * a as u64);
             let hdr = self.op2(Op::Add, Rep::I64, base, k);
             let t = self.emit(Op::CallLevel, Rep::Val, a as u16, count.0, hdr.0, fs.0);
-            let r = self.results(t, all);
+            let r = self.call_results(t, p.all());
             self.leave(&mut on, r);
         }
-        let [first, n, at] = self.join(on).unwrap_or([Val::NONE; 3]);
-        self.results.push([first, n, at]);
-        first
+        let r = self.join(on).unwrap_or([Val::NONE; 3]);
+        self.results.push(r);
+        r[0]
+    }
+
+    /// Store a word of the header the call writes.
+    fn header(&mut self, p: &Parts, f: Field, v: Val) {
+        self.emit(Op::Store, Rep::None, f as u16, p.base.0, v.0, p.a());
+    }
+
+    /// The call of known callee `k`, closure `cell`, at its register entry
+    /// (`abi::known_miss` while it has none): the first parameters in
+    /// registers, the rest in the callee's slots, missing ones nil.
+    fn call_direct(
+        &mut self,
+        p: &Parts,
+        site: u16,
+        k: KnownLua,
+        cell: Val,
+        args: &[Val],
+    ) -> [Val; 3] {
+        let nil = self.k64(Rep::Val, Value::nil().to_raw());
+        let mut regs = Vec::with_capacity(abi::REG_ARGS as usize);
+        for j in 0..k.params as usize {
+            let v = args.get(j).copied().unwrap_or(nil);
+            if j < abi::REG_ARGS as usize {
+                regs.push(v.0);
+            } else {
+                let slot = p.a() + HDR as u32 + j as u32;
+                self.emit(Op::SlotStore, Rep::None, slot as u16, v.0, 0, 0);
+            }
+        }
+        self.header(p, Field::HdrCell, cell);
+        let flags = self.k64(Rep::I64, 0);
+        self.header(p, Field::HdrRet, flags);
+        let at = self.g.extra.len() as u32;
+        let n = regs.len() as u32;
+        self.g.extra.extend(regs);
+        let t = self.emit(Op::CallDirect, Rep::Val, site, at, n, p.fs.0);
+        self.call_results(t, p.all())
+    }
+
+    /// The call of a callee the builder knows nothing of, a level's call of
+    /// the header its `slow`.
+    fn call_unknown(&mut self, p: &Parts, callee: Val, on: &mut Join<3>, slow: &mut Join<0>) {
+        let is_fn = self.emit(Op::IsType, Rep::B1, TypeSet::FUN.bits(), callee.0, 0, 0);
+        let fun = self.fork_or_leave(is_fn, false, slow, []);
+        if !self.arm(fun) {
+            return;
+        }
+        let f = self.proved(is_fn, true, callee, TypeSet::FUN);
+        let f = self.unboxed(f, TypeSet::FUN);
+        // Word 0 for either arm; the level's call writes it again.
+        self.header(p, Field::HdrCell, f);
+        let kind = self.load(Field::FnKind, f, 0);
+        let zero = self.k32(Rep::I32, 0);
+        let fixed = self.cmp(Op::Cmp, Cc::Eq, kind, zero);
+        let (lua, other) = self.fork(fixed, false, false);
+        if self.arm(lua) {
+            let proto = self.load(Field::FnProto, f, 0);
+            self.call_fast(p, proto, on, slow);
+        }
+        if self.arm(other) {
+            // A vararg Lua function (1) goes to the level; a native, whose
+            // byte is its niche, to its entry.
+            let one = self.k32(Rep::I32, 1);
+            let native = self.cmp(Op::Cmp, Cc::Ne, kind, one);
+            let n = self.fork_or_leave(native, false, slow, []);
+            if self.arm(n) {
+                let r = self.call_native(p);
+                self.leave(on, r);
+            }
+        }
+    }
+
+    /// The call of `proto`'s fast entry, `slow` where it has none.
+    fn call_fast(&mut self, p: &Parts, proto: Val, on: &mut Join<3>, slow: &mut Join<0>) {
+        let entry = self.load(Field::ProtoFast, proto, 0);
+        let null = self.k64(Rep::I64, 0);
+        let has = self.cmp(Op::Cmp, Cc::Ne, entry, null);
+        let fast = self.fork_or_leave(has, false, slow, []);
+        if self.arm(fast) {
+            let flags = self.k64(Rep::I64, 0);
+            self.header(p, Field::HdrRet, flags);
+            let r = self.call_entry(p, entry);
+            self.leave(on, r);
+        }
+    }
+
+    /// The call of a native: every one's entry is the adapter, which writes
+    /// word 1.
+    fn call_native(&mut self, p: &Parts) -> [Val; 3] {
+        let entry = self.k64(Rep::Ptr, abi::native_adapter as *const () as u64);
+        self.call_entry(p, entry)
+    }
+
+    fn call_entry(&mut self, p: &Parts, entry: Val) -> [Val; 3] {
+        let a = p.a() as u16;
+        let t = self.emit(Op::CallEntry, Rep::Val, a, entry.0, p.count.0, p.fs.0);
+        self.call_results(t, p.all())
     }
 
     /// Call `t`'s results: the first, and where `all`, the count and the
     /// results pointer; none otherwise, which the join passes on as none.
-    fn results(&mut self, t: Val, all: bool) -> [Val; 3] {
+    fn call_results(&mut self, t: Val, all: bool) -> [Val; 3] {
         if !all {
             return [t, Val::NONE, Val::NONE];
         }

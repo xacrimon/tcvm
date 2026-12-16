@@ -843,6 +843,7 @@ fn table_columns() {
             "CallHelper",
             "Call",
             "CallEntry",
+            "CallDirect",
             "CallLevel",
             "Result",
             "Arith",

@@ -589,6 +589,9 @@ ops! {
     // The frame's base, which frame fields are loaded from.
     Base        Both No     (No No No)        Ptr      Rep    No        [] [] [PLAIN];
     Thread      Both No     (No No No)        Ptr      Rep    No        [] [] [PLAIN];
+    // Parameter `aux` as a function region's caller passed it, in its
+    // register (the frame's opening defines it): its slot need not hold it.
+    Arg         Both Slot   (No No No)        Val      Rep    No        [] [] [PINNED PLAIN];
     SlotLoad    Both Slot   (No No No)        Val      Rep    SlotLoad  [SLOT] [] [PLAIN];
     SlotStore   Both Slot   (Val No No)       None     Rep    SlotStore [] [SLOT] [PLAIN];
 
@@ -675,6 +678,9 @@ ops! {
     // level of the header written at address `b`, `a` arguments: the header
     // at slot `aux`. The first result.
     CallEntry   L    Slot   (Ptr I64 Fs)      Val      Rep    No        [ALL] [ALL] [CALLS HOMES];
+    // The call of a known callee's register entry, the operands its first
+    // parameters; `aux` its record (`Sites::calls`).
+    CallDirect  L    Site   (Vals Len Fs)     Val      Rep    No        [ALL] [ALL] [CALLS HOMES];
     CallLevel   L    Slot   (I64 W64 Fs)      Val      Rep    No        [ALL] [ALL] [CALLS HOMES];
     // Of call `a`: its result count (`aux` 1, `I64`) or the pointer to its
     // results (2, `Ptr`), past which the second and later are.

@@ -84,6 +84,9 @@ const fn pinned(r: usize) -> Slot {
 /// A Lua call's results: the first, the count and the pointer to them, as
 /// a compiled callee's `Ret` and `abi::ret_to_native` leave them.
 const RESULTS: [PReg; 3] = [x(0), x(20), x(21)];
+/// A function's first parameters, at its register entry.
+const PARAMS: [PReg; 8] = [x(0), x(1), x(2), x(3), x(4), x(5), x(6), x(7)];
+const _: () = assert!(PARAMS.len() == crate::jit::backend::aarch64::abi::REG_ARGS as usize);
 /// `CallEntry`'s pinned list: the results, then the count.
 static ENTRY_PINS: Pins = Pins {
     defs: &RESULTS,
@@ -94,6 +97,17 @@ static ENTRY_PINS: Pins = Pins {
 static LEVEL_PINS: Pins = Pins {
     defs: &RESULTS,
     uses: &[x(20), x(21)],
+};
+
+/// `CallDirect`'s: the results, then the callee's first parameters.
+static DIRECT_PINS: Pins = Pins {
+    defs: &RESULTS,
+    uses: &PARAMS,
+};
+/// `Entry`'s: the first parameters, as the register entry has them.
+static PARAM_PINS: Pins = Pins {
+    defs: &PARAMS,
+    uses: &[],
 };
 
 macro_rules! list {
@@ -132,8 +146,9 @@ macro_rules! mops {
 
 // name [slots] list clobbers flow remat pseudo
 mops! {
-    // Opens the native frame.
-    Entry     [NO NO NO]       None None Fall false true;
+    // Opens the native frame, the list the function's first parameters
+    // where the region takes any.
+    Entry     [START LEN NO]   PARAM_PINS None Fall false true;
     // Constants: one that fits 32 bits zero-extended, and one in the pool.
     MovImm    [D IMM NO]       None None Fall true false;
     MovWide   [D WIDE NO]      None None Fall true false;
@@ -235,6 +250,10 @@ mops! {
     // the header whose address is in x21 through a level (`abi::level_call`).
     // A callee keeps no register for its caller.
     CallEntry [U START LEN]    ENTRY_PINS Allocatable Fall false false;
+    // The call of the register entry of the prototype in the immediate
+    // (`Selected::direct`), which `jit::set_fast` repoints, with its first
+    // parameters.
+    CallDirect [IMM START LEN] DIRECT_PINS Allocatable Fall false false;
     CallLevel [START LEN NO]   LEVEL_PINS Allocatable Fall false false;
     // `BASE` moved by the immediate, to a callee's frame and back.
     AddBase   [IMM NO NO]      None None Fall false false;

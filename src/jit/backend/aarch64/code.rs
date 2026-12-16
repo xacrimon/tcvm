@@ -2,7 +2,7 @@
 //! encodings for patching and islands, and making written code fetchable,
 //! as aarch64 does not keep the instruction cache coherent with stores.
 
-use crate::jit::backend::aarch64::abi::{exit_common, jit_level, level_enter};
+use crate::jit::backend::aarch64::abi::{exit_common, jit_level, known_miss, level_enter};
 
 /// Reach of direct branches: code in `[a, a + len)` reaches every target in
 /// `[lo, hi)` when `a + len - lo <= REACH` and `hi - a <= REACH` (`b`/`bl`
@@ -56,6 +56,7 @@ pub(crate) fn island(target: usize) -> [u8; ISLAND] {
     // in it, and `jit_level` in x17 too, have their own.
     let s: u32 = if target == exit_common as *const () as usize
         || target == level_enter as *const () as usize
+        || target == known_miss as *const () as usize
     {
         17
     } else if target == jit_level as *const () as usize {

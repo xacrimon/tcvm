@@ -413,6 +413,25 @@ handler! {
         start!(pc, rt, callee)
     }
 
+    /// A direct call's callee without a compiled entry (`abi::known_miss`):
+    /// `pc` is the header, complete, word 0 its closure, a Lua function that
+    /// is not vararg, and `insn` its parameters, all filled in.
+    #[cfg(jit)]
+    slow fn jit_enter_known {
+        let nb = unsafe { (pc as *mut Value<'gc>).add(HDR) };
+        let callee = unsafe { frame::closure(nb) };
+        if crate::utils::hint::unlikely(
+            unsafe { nb.add(callee.max_stack_size as usize) }.cast_const() > thread!().stack_end,
+        ) {
+            // `enter` grows the stack or raises, with a function in word 0.
+            unsafe { (pc as *mut Value<'gc>).write(Value::function(callee.function())) };
+            tail!(crate::jit::jit_enter)
+        }
+        set_closure!(callee);
+        base = nb;
+        start!(pc, rt, callee)
+    }
+
     /// `enter` of a Lua callee with missing parameters or varargs.
     slow fn enter_fixup {
         let nargs = insn.as_nret();

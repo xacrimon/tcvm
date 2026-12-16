@@ -213,6 +213,7 @@ pub(crate) fn verify(g: &Graph, lowered: bool) -> Result<(), String> {
             | Op::StoreIdx
             | Op::Base
             | Op::Thread
+            | Op::Arg
             | Op::SlotLoad
             | Op::SlotStore
             | Op::Add
@@ -265,6 +266,7 @@ pub(crate) fn verify(g: &Graph, lowered: bool) -> Result<(), String> {
             | Op::CallHelper
             | Op::Call
             | Op::CallEntry
+            | Op::CallDirect
             | Op::CallLevel
             | Op::Result
             | Op::CheckType

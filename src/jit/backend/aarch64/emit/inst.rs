@@ -3,7 +3,7 @@
 //! stack registers inside the frame pseudo-instructions, are the only ones
 //! named here (`jit::rails`).
 
-use super::Em;
+use super::{Direct, Em};
 use crate::jit::backend::aarch64::abi::{self, BASE, THREAD};
 use crate::jit::backend::aarch64::asm::{self, Cond, Extend, FP, Gpr, LR, Label, SP};
 use crate::jit::backend::aarch64::inst::{MOp, Sz};
@@ -160,6 +160,18 @@ impl Em<'_> {
             MOp::Call => (self.a).bl_far(crate::jit::helpers::address(Helper::of(imm as u16))),
             MOp::CallCold => (self.a).bl_far(abi::cold_address(Helper::of(imm as u16))),
             MOp::CallEntry => self.a.blr(self.r(i, 0)),
+            // Its stub until `compile` registers the call.
+            MOp::CallDirect => {
+                let (at, stub) = (self.a.new_label(), self.a.new_label());
+                self.a.bind(at);
+                self.a.bl(stub);
+                self.direct.push(Direct {
+                    inst: i,
+                    callee: imm,
+                    at,
+                    stub,
+                });
+            }
             MOp::CallLevel => self.a.bl_far(abi::level_call as *const () as usize),
             MOp::AddBase => self.a.add_imm(asm::Sz::X, BASE, BASE, imm as u64),
             MOp::SubBase => self.a.sub_imm(asm::Sz::X, BASE, BASE, imm as u64),

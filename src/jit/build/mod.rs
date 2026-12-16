@@ -15,10 +15,13 @@ use crate::dmm::Gc;
 use crate::env::function::Prototype;
 use crate::env::value::Value;
 use crate::instruction::{ArithKind, Family, Instruction, Op as Bc};
+use crate::jit::backend::target::abi::REG_ARGS;
 use crate::jit::compile::Bail;
 use crate::jit::feedback as fb;
 use crate::jit::ir::emit::Emitter;
+use crate::jit::ir::fields::Field;
 use crate::jit::ir::ops::{Cc, ExitKind, ExitTag, Heaps, Helper, Op};
+use crate::jit::ir::sites::{Known, KnownLua};
 use crate::jit::ir::table::{self, Key};
 use crate::jit::ir::types::{Fact, FactFlags, Rep, TypeSet};
 use crate::jit::ir::{Block, BlockFlags, HOME, Loop, Pool, Val, Want};
@@ -135,12 +138,24 @@ struct Builder<'a, 'gc> {
     shapes: Vec<crate::env::Shape<'gc>>,
     /// The holder's slot the walk under way found, for its type.
     holder_slot: Option<crate::env::shape::Field<'gc>>,
+    /// The prototypes of known Lua callees (`KnownLua::index`).
+    protos: Vec<Gc<'gc, Prototype<'gc>>>,
     /// The instructions compiled as a deopt for want of code.
     missing: Vec<Bc>,
     /// Where the values up to the thread's `top` start, after a call that
     /// wanted all its results: for the instruction that takes them.
     open_top: Option<u8>,
 }
+
+/// What a build gives beside the graph: the shapes its site records name,
+/// the instructions it has no code for, the dependencies, and the known
+/// callees' prototypes.
+pub(crate) type Built<'gc> = (
+    Vec<crate::env::Shape<'gc>>,
+    Vec<Bc>,
+    Vec<Dep<'gc>>,
+    Vec<Gc<'gc, Prototype<'gc>>>,
+);
 
 /// Build the region of `proto` entered at `entry_pc` into `e`, which was
 /// reset. A region the builder cannot make sets the emitter's bail.
@@ -151,7 +166,7 @@ pub(crate) fn build<'gc>(
     cfg: &Cfg,
     closure: crate::env::function::LuaFn<'gc>,
     entry_pc: u32,
-) -> (Vec<crate::env::Shape<'gc>>, Vec<Bc>, Vec<Dep<'gc>>) {
+) -> Built<'gc> {
     let root = cfg.block_of[entry_pc as usize];
     // The loops around a loop region's own have entries of their own, which
     // enter it the ordinary way: reached from here, they would enter it twice.
@@ -191,6 +206,7 @@ pub(crate) fn build<'gc>(
         state: Val::NONE,
         shapes: Vec::new(),
         holder_slot: None,
+        protos: Vec::new(),
         missing: Vec::new(),
         open_top: None,
     };
@@ -208,10 +224,10 @@ pub(crate) fn build<'gc>(
         }
         b.block(bb, bb == root, entry_pc);
     }
-    (b.shapes, b.missing, b.deps)
+    (b.shapes, b.missing, b.deps, b.protos)
 }
 
-impl Builder<'_, '_> {
+impl<'gc> Builder<'_, 'gc> {
     /// The loops of the control flow from `root`; false where it is
     /// irreducible.
     fn find_loops(&mut self, root: u32, rpo: &[u32], order: &[usize]) -> bool {
@@ -388,9 +404,9 @@ impl Builder<'_, '_> {
         let (a, b, c) = (i.a(), i.b(), i.c());
         let calls = matches!(i.op(), Bc::CALLS | Bc::CALLS_R0 | Bc::CALLS_R1);
         let v = self.reg(if calls { i.e() as u8 } else { a });
-        let (callee, native_cell) = match self.constant_native(v) {
-            Some(cell) => (v, cell),
-            None => self.known_native(v),
+        let (callee, known) = match self.constant_callee(v) {
+            Some(known) => (v, known),
+            None => self.known_callee(v),
         };
         if calls || callee != v {
             self.set(a, callee);
@@ -407,7 +423,7 @@ impl Builder<'_, '_> {
             b,
             c,
             pc: self.pc,
-            native_cell,
+            known,
         }) else {
             return self.e.bail(Bail::TooLarge);
         };
@@ -426,7 +442,7 @@ impl Builder<'_, '_> {
             let v = self.reg(r);
             self.e.g.extra.push(v.0);
         }
-        let n = (end - a - 4) as u32 + 1;
+        let n = self.e.g.extra.len() as u32 - at;
         let v = self.e.emit(Op::Call, Rep::Val, site, at, n, fs.0);
         // The header's registers no result lands in hold what the call left
         // there, which nothing reads; a register live past it all the same
@@ -516,45 +532,83 @@ impl Builder<'_, '_> {
         self.e.emit(Op::Ret, Rep::None, 0, first.0, count.0, at.0);
     }
 
-    /// The callee of the call at this pc: where the site's callee word names
-    /// one native and no guard on it failed, that native, guarded by an
-    /// identity check (`Const`), and its cell; else `callee` and zero.
-    fn known_native(&mut self, callee: Val) -> (Val, u64) {
+    /// The callee of the call at this pc by what the site saw, where no
+    /// guard on it failed: one function, behind an identity check, which
+    /// stands for `callee`; or closures of one prototype, behind a check of
+    /// that. Both leave with `Const`.
+    fn known_callee(&mut self, callee: Val) -> (Val, Known) {
         let pc = self.pc as usize;
+        let unknown = (callee, Known::None);
         let Some(word) = self.proto.feedback.callee(pc).map(|c| c.get()) else {
-            return (callee, 0);
+            return unknown;
         };
-        if word == 0 || word & 1 != 0 || self.proto.feedback.bits(pc) & fb::CONST_MISS != 0 {
-            return (callee, 0);
+        if word == 0
+            || word == crate::env::feedback::MEGAMORPHIC
+            || self.proto.feedback.bits(pc) & fb::CONST_MISS != 0
+        {
+            return unknown;
+        }
+        let state = self.state();
+        let guard = |b: &mut Self, same: Val| {
+            let tag = ExitTag::Const as u16;
+            (b.e).emit(Op::Guard, Rep::None, tag, same.0, state.0, u32::MAX);
+        };
+        if let Some(p) = crate::env::feedback::slot_proto(word) {
+            let f = self
+                .e
+                .check_type(callee, TypeSet::FUN, ExitTag::Const, state);
+            // A native's word there is never a prototype's address.
+            let has = self.e.load(Field::FnProto, f, 0);
+            let lua = self.known_lua(p, 0);
+            let k = self.e.k64(Rep::Ptr, lua.proto);
+            let same = self.e.cmp(Op::Cmp, Cc::Eq, has, k);
+            guard(self, same);
+            return (callee, Known::Lua(lua));
         }
         // SAFETY: a callee word without bit 0 holds a live function's bits.
         let f = unsafe { Value::from_raw(word) };
-        if f.get_function().and_then(|f| f.as_native()).is_none() {
-            return (callee, 0);
-        }
-        let cell = word & crate::vm::frame::PTR_MASK;
-        let state = self.state();
+        let Some(known) = self.function(f) else {
+            return unknown;
+        };
         let k = self.konst(f);
         self.e.note(callee, Want::Const(k), state);
         let same = self.e.cmp(Op::Cmp, Cc::Eq, callee, k);
-        self.e.emit(
-            Op::Guard,
-            Rep::None,
-            ExitTag::Const as u16,
-            same.0,
-            state.0,
-            u32::MAX,
-        );
-        (k, cell)
+        guard(self, same);
+        (k, known)
     }
 
-    /// The cell of the native `callee` is on every path that does not
-    /// leave: a constant, or a field load whose every arm the walk answered
-    /// with that constant (its record pinned so, `FieldSite::pinned`). The
-    /// region's dependencies keep it: no identity check.
-    fn constant_native(&mut self, callee: Val) -> Option<u64> {
+    /// What a call of constant `v` knows, none where it is no function.
+    fn function(&mut self, v: Value<'gc>) -> Option<Known> {
+        let f = v.get_function()?;
+        let cell = v.to_raw() & crate::vm::frame::PTR_MASK;
+        Some(match f.as_lua() {
+            Some(f) => Known::Lua(self.known_lua(f.proto, cell)),
+            None => Known::Native(cell),
+        })
+    }
+
+    fn known_lua(&mut self, p: Gc<'gc, Prototype<'gc>>, cell: u64) -> KnownLua {
+        let index = (self.protos.iter().position(|q| Gc::ptr_eq(*q, p))).unwrap_or_else(|| {
+            self.protos.push(p);
+            self.protos.len() - 1
+        });
+        KnownLua {
+            cell,
+            // As a closure holds it: the box.
+            proto: (Gc::as_ptr(p) as usize - Gc::<Prototype<'_>>::VALUE_OFFSET) as u64,
+            index: index as u32,
+            params: p.num_params,
+            vararg: p.is_vararg,
+        }
+    }
+
+    /// The function `callee` is on every path that does not leave: a
+    /// constant, or a field load whose every arm the walk answered with that
+    /// constant (its record pinned so, `FieldSite::pinned`). The region's
+    /// dependencies keep it: no identity check.
+    fn constant_callee(&mut self, callee: Val) -> Option<Known> {
         use crate::jit::ir::sites::{Form, Found};
-        let i = self.e.g.inst(callee);
+        let i = *self.e.g.inst(callee);
         let word = match i.op {
             Op::KObj => self.pool.words[i.a as usize],
             Op::GetField => {
@@ -575,12 +629,11 @@ impl Builder<'_, '_> {
             _ => return None,
         };
         // SAFETY: a constant's word, which the pool keeps.
-        let f = unsafe { Value::from_raw(word) };
-        f.get_function()?.as_native()?;
+        let known = self.function(unsafe { Value::from_raw(word) })?;
         if i.op == Op::GetField {
             self.e.sites.fields[i.aux as usize].pinned = true;
         }
-        Some(word & crate::vm::frame::PTR_MASK)
+        Some(known)
     }
 
     fn deopt(&mut self, tag: ExitTag) {
@@ -673,8 +726,20 @@ impl Builder<'_, '_> {
         }
         (self.bb, self.pc, self.state, self.open_top) = (bb, start, Val::NONE, None);
         if root {
+            let func = self.cfg.code[start as usize].op() == Bc::FUNC && !self.proto.is_vararg;
+            let params = 0..if func {
+                self.proto.num_params.min(REG_ARGS) as usize
+            } else {
+                0
+            };
             for r in self.live(start).iter() {
-                let v = self.e.emit(Op::SlotLoad, Rep::Val, r as u16, 0, 0, 0);
+                // A function's first parameters come in registers.
+                let op = if params.contains(&r) {
+                    Op::Arg
+                } else {
+                    Op::SlotLoad
+                };
+                let v = self.e.emit(op, Rep::Val, r as u16, 0, 0, 0);
                 self.set(r as u8, v);
             }
         } else {

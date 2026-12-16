@@ -35,6 +35,9 @@ pub(crate) const JUMP_TARGET: usize = JIT + offset_of!(JitRuntime, jump_target);
 /// `JitRuntime::enter` and `jit_enter`, the handlers a level call runs.
 pub(crate) const ENTER: usize = JIT + offset_of!(JitRuntime, enter);
 pub(crate) const JIT_ENTER: usize = JIT + offset_of!(JitRuntime, jit_enter);
+/// A missed direct call's: its handler, and the continuation it writes.
+pub(crate) const ENTER_KNOWN: usize = JIT + offset_of!(JitRuntime, jit_enter_known);
+pub(crate) const RET_BITS: usize = JIT + offset_of!(JitRuntime, ret_bits);
 /// `JitRuntime::native_act`, what a native's adapter runs in a level.
 pub(crate) const NATIVE_ACT: usize = JIT + offset_of!(JitRuntime, native_act);
 /// The runtime register's value for `ctx` (the `State`'s address), and the
