@@ -68,6 +68,10 @@ pub struct Prototype<'gc> {
     #[cfg(jit)]
     #[collect(require_static)]
     pub(crate) jit_fast: Cell<usize>,
+    /// The regions assuming its closures agree on an upvalue `k`, group
+    /// `1 << (k % 64)`.
+    #[cfg(jit)]
+    pub(crate) upval_deps: crate::jit::deps::DepSlot<'gc>,
     /// Closures made of it, up to 2: a callee whose prototype made several
     /// is guarded by its prototype rather than its identity (LuaJIT's
     /// `PROTO_CLCOUNT`).

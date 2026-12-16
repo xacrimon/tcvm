@@ -159,6 +159,9 @@ pub(crate) struct FieldSite {
     /// A load's walk from the strings' metatable, where the site saw
     /// strings.
     pub(crate) string: Walk,
+    /// The receiver is one table: what a load finds from it on; for a
+    /// store, its slot, `cases[0]` the store.
+    pub(crate) constant: Walk,
     /// A call takes the load's one constant for its callee (`Builder::call`):
     /// a receiver the record does not cover leaves rather than take the
     /// helper, which could answer otherwise.
@@ -177,6 +180,15 @@ pub(crate) struct CallSite {
     pub(crate) c: u8,
     pub(crate) pc: u32,
     pub(crate) native_cell: u64,
+}
+
+/// What a slot's value is where a nil there asks the class's `__index`.
+fn not_nil(t: SlotType) -> Fact {
+    if t.fact.set.intersects(TypeSet::NIL) {
+        Fact::ANY
+    } else {
+        t.fact
+    }
 }
 
 #[derive(Default)]
@@ -247,29 +259,29 @@ impl Sites {
         true
     }
 
+    /// What a load the walk answered gives.
+    fn walked(&self, w: &Walk) -> Fact {
+        match w.found {
+            Found::Nil => Fact::of(TypeSet::NIL),
+            Found::Const => Fact::of(TypeSet::from_bits_retain(w.set)),
+            Found::Slot => not_nil(w.ty),
+            Found::None | Found::Live | Found::LiveNil | Found::Helper => Fact::ANY,
+        }
+    }
+
     /// What a load by `site` gives on every path but its exits: `ANY` where
     /// one may take the helper.
     pub(crate) fn result(&self, site: &FieldSite) -> Fact {
+        if site.constant.found != Found::None {
+            return self.walked(&site.constant);
+        }
         let nil = Fact::of(TypeSet::NIL);
-        // A nil there asks the class's `__index`.
-        let walked = |t: SlotType| {
-            if t.fact.set.intersects(TypeSet::NIL) {
-                Fact::ANY
-            } else {
-                t.fact
-            }
-        };
-        let of = |w: &Walk| match w.found {
-            Found::Nil => nil,
-            Found::Const => Fact::of(TypeSet::from_bits_retain(w.set)),
-            Found::Slot => walked(w.ty),
-            Found::None | Found::Live | Found::LiveNil | Found::Helper => Fact::ANY,
-        };
+        let of = |w: &Walk| self.walked(w);
         let cases = site.cases[..site.n as usize].iter().map(|c| match c.form {
             Form::Own => {
                 let s = self.shapes[c.rec as usize];
                 let plain = s.class == 0 || !s.volatile && !s.has.contains(MetamethodBits::INDEX);
-                if plain { c.ty.fact } else { walked(c.ty) }
+                if plain { c.ty.fact } else { not_nil(c.ty) }
             }
             Form::Absent if !c.classed => nil,
             Form::Inherit => of(&c.walk),

@@ -6,10 +6,11 @@ use super::Builder;
 use super::Dep;
 use crate::env::MtCache;
 use crate::env::function::InlineCache;
+use crate::env::shape::mirrored;
 use crate::env::shape::{Field as Slot, Kind};
 use crate::env::table::SlotLoc;
 use crate::env::value::Value;
-use crate::env::{LuaString, MetamethodBits, Shape};
+use crate::env::{LuaString, MetamethodBits, Shape, Table};
 use crate::instruction::{Instruction, Op as Bc};
 use crate::jit::compile::Bail;
 use crate::jit::deps;
@@ -20,11 +21,19 @@ use crate::jit::ir::fields::Field;
 use crate::jit::ir::ops::{Cc, ExitTag, Helper, Op};
 use crate::jit::ir::sites::{ASSUMED, Case, FieldSite, Form, Found, ShapeRec, SlotType, Walk};
 use crate::jit::ir::types::{Fact, Rep, TypeSet};
-use crate::jit::ir::{BlockFlags, Val};
+use crate::jit::ir::{BlockFlags, Val, Want};
 
 /// The most `__index` levels a compile walks: a deeper chain, or a cycle,
 /// takes the helper.
 const MAX_WALK: usize = 8;
+
+/// Where an `__index` walk starts: from tables of a class that lack the
+/// key, or at a table itself.
+#[derive(Clone, Copy)]
+enum Start<'gc> {
+    Class(Option<MtCache<'gc>>),
+    Table(Table<'gc>),
+}
 
 impl<'gc> Builder<'_, 'gc> {
     fn load(&mut self, f: Field, base: Val, k: u32) -> Val {
@@ -46,14 +55,137 @@ impl<'gc> Builder<'_, 'gc> {
         (cell, at)
     }
 
+    /// By-value upvalue `k`: the value every closure of the prototype has, on
+    /// their agreeing while each new one is compared; past that a function or
+    /// a table is compared with this closure's; known to vary, it is loaded.
+    fn upval(&mut self, k: u8) -> Val {
+        let feedback = &self.proto.feedback;
+        let load = |b: &mut Self| {
+            let c = b.closure();
+            b.load(Field::Upval, c, k as u32)
+        };
+        if feedback.upvalue_varies(k as usize) {
+            return load(self);
+        }
+        // SAFETY: the instruction reads a by-value upvalue.
+        let v = unsafe { self.closure.upvalues()[k as usize].value };
+        if feedback.compared_all() {
+            self.depend(Dep::Upval(self.proto, k));
+            let at = self.deps.len() as u32 - 1;
+            self.e.sites.use_deps((at, 1));
+            return self.konst(v);
+        }
+        let x = load(self);
+        if v.get_function().is_none() && v.get_table().is_none() {
+            return x;
+        }
+        let (state, c) = (self.state(), self.konst(v));
+        self.e.note(x, Want::Const(c), state);
+        let same = self.e.cmp(Op::Cmp, Cc::Eq, x, c);
+        let tag = ExitTag::Const as u16;
+        (self.e).emit(Op::Guard, Rep::None, tag, same.0, state.0, u32::MAX);
+        c
+    }
+
+    /// The table `v` is a constant of.
+    fn constant_table(&self, v: Val) -> Option<Table<'gc>> {
+        let i = self.e.g.inst(v);
+        let word = (i.op == Op::KObj).then(|| self.pool.words[i.a as usize])?;
+        // SAFETY: a constant's word, which the pool keeps.
+        unsafe { Value::from_raw(word) }.get_table()
+    }
+
+    /// Whether `key` of `t`, read at `pc`, makes `t` a namespace: it holds a
+    /// function of which there is one, or a table the next instruction reads
+    /// such a key of. An object's methods are its class's, or closures made
+    /// for it.
+    fn namespace(&self, t: Table<'gc>, key: LuaString<'gc>, pc: u32) -> bool {
+        let s = t.shape();
+        if s.is_dict() || s.mt_cache().is_some() {
+            return false;
+        }
+        let Some(k) = s.find_slot(key) else {
+            return false;
+        };
+        let v = t.inner().borrow().named_get(k);
+        if let Some(f) = v.get_function() {
+            return f.as_lua().is_none_or(|f| f.proto.closures.get() == 1);
+        }
+        let (Some(t), Some(&next)) = (v.get_table(), self.cfg.code.get(pc as usize + 1)) else {
+            return false;
+        };
+        if !matches!(next.op().unquickened(), Bc::GETFIELD | Bc::SELF) {
+            return false;
+        }
+        let (dst, _, _, _) = self.cfg.code[pc as usize].abde();
+        let (_, b, _, e) = next.abde();
+        b == dst
+            && (self.proto.constants[e as usize].get_string())
+                .is_some_and(|key| self.namespace(t, key, pc + 1))
+    }
+
+    /// What a load of `key` from table `t` itself finds, where `t` is
+    /// watched or may be at install.
+    fn constant_load(&mut self, t: Table<'gc>, key: LuaString<'gc>) -> Walk {
+        let s = t.shape();
+        if s.is_watched() && !s.is_volatile_holder() {
+            let w = self.walk(Start::Table(t), key, false);
+            return if w.found == Found::Helper {
+                Walk::NONE
+            } else {
+                w
+            };
+        }
+        if s.is_watched() || !self.namespace(t, key, self.pc) {
+            return Walk::NONE;
+        }
+        let k = s.find_slot(key).expect("a namespace holds the key");
+        let at = self.deps.len() as u32;
+        self.depend(Dep::Table(t, deps::slot_group(k)));
+        let mut w = Walk {
+            found: Found::Const,
+            deps: (at, 1),
+            ..Walk::NONE
+        };
+        self.found(&mut w, t.inner().borrow().named_get(k));
+        w
+    }
+
+    /// Where a store of `key` to table `t` itself goes, where `t` is watched
+    /// and the slot was changed before, so nothing assumes its value.
+    fn constant_store(&mut self, t: Table<'gc>, key: LuaString<'gc>) -> Walk {
+        let s = t.shape();
+        let slot = s.find_slot(key).filter(|&k| {
+            let told = s.as_mt().is_some() && mirrored(key);
+            s.is_watched() && !s.is_volatile_holder() && s.slot_mutable(k) && !told
+        });
+        let Some(k) = slot else {
+            return Walk::NONE;
+        };
+        let at = self.deps.len() as u32;
+        // Its place, which every move but a new key's ends.
+        self.depend(Dep::Shape(s, deps::slot_group(k)));
+        Walk {
+            found: Found::Slot,
+            deps: (at, 1),
+            ..Walk::NONE
+        }
+    }
+
+    /// `v` as what the walk found.
+    fn found(&mut self, w: &mut Walk, v: Value<'gc>) {
+        w.value = v.to_raw();
+        w.set = TypeSet::of(v).bits();
+        if TypeSet::HEAP.contains(TypeSet::of(v)) {
+            w.index = self.pool.intern(v.to_raw());
+        }
+    }
+
     /// The receiver of a constant-key site: a register, a by-value upvalue,
     /// or a shared cell's value.
     fn receiver(&mut self, i: Instruction) -> Val {
         match i.op().unquickened() {
-            Bc::GETTABUP | Bc::SETTABUP => {
-                let c = self.closure();
-                self.load(Field::Upval, c, i.b() as u32)
-            }
+            Bc::GETTABUP | Bc::SETTABUP => self.upval(i.b()),
             Bc::GETTABUP_REF | Bc::SETTABUP_REF => {
                 let (_, at) = self.cell(i.b());
                 self.load(Field::CellValue, at, 0)
@@ -64,10 +196,7 @@ impl<'gc> Builder<'_, 'gc> {
 
     pub(super) fn getupval(&mut self, i: Instruction) {
         let v = match i.op() {
-            Bc::GETUPVAL => {
-                let c = self.closure();
-                self.load(Field::Upval, c, i.b() as u32)
-            }
+            Bc::GETUPVAL => self.upval(i.b()),
             _ => {
                 let (_, at) = self.cell(i.b());
                 self.load(Field::CellValue, at, 0)
@@ -139,10 +268,16 @@ impl<'gc> Builder<'_, 'gc> {
     /// cache word `ic`: a case per shape its cache entry and its shape list
     /// name, each found by looking the key up in the shape. None where the
     /// compile has more sites than an op can name.
-    fn field_site(&mut self, ic: u16, e: u16, get: bool) -> Option<u16> {
+    fn field_site(&mut self, recv: Val, ic: u16, e: u16, get: bool) -> Option<u16> {
         let kv = self.proto.constants[e as usize];
         let Some(key) = kv.get_string() else {
             crate::jit::bug!("a field site's key is no string");
+        };
+        let one = self.constant_table(recv);
+        let constant = match one {
+            Some(t) if get => self.constant_load(t, key),
+            Some(t) => self.constant_store(t, key),
+            None => Walk::NONE,
         };
         let feedback = &self.proto.feedback;
         let cached = match feedback.cache(ic as usize).get() {
@@ -155,6 +290,21 @@ impl<'gc> Builder<'_, 'gc> {
         for s in cached.into_iter().chain(feedback.shapes(self.pc as usize)) {
             if !s.is_deprecated() && !shapes.iter().any(|&x| Shape::ptr_eq(x, s)) {
                 shapes.push(s);
+            }
+        }
+        // A constant table in a stable shape is in it, whatever the site saw.
+        if let Some(t) = one {
+            let s = t.shape();
+            if constant.found != Found::None {
+                shapes.clear();
+                if !get {
+                    shapes.push(s);
+                }
+            } else if s.is_stable() && !s.is_dict() && !s.grows() {
+                shapes = vec![s];
+                let rec = self.shape_rec(s);
+                let shape = self.e.sites.shape_fact(rec);
+                self.e.know_shape(recv, shape);
             }
         }
         let none = Case {
@@ -175,6 +325,7 @@ impl<'gc> Builder<'_, 'gc> {
             n: 0,
             cases: [none; MAX_SHAPES],
             string: Walk::NONE,
+            constant,
             pinned: false,
             result: Fact::ANY,
         };
@@ -185,7 +336,7 @@ impl<'gc> Builder<'_, 'gc> {
             }
             site.n = shapes.len() as u8;
         }
-        if get && self.proto.feedback.bits(self.pc as usize) & fb::STR != 0 {
+        if get && one.is_none() && self.proto.feedback.bits(self.pc as usize) & fb::STR != 0 {
             site.string = self.string_walk(key);
         }
         if get {
@@ -219,7 +370,7 @@ impl<'gc> Builder<'_, 'gc> {
                 None => c.form = Form::Absent,
             }
             if slot.is_none() && c.classed {
-                let w = self.walk(s.mt_cache(), key, false);
+                let w = self.walk(Start::Class(s.mt_cache()), key, false);
                 if w.found != Found::Helper {
                     (c.form, c.walk) = (Form::Inherit, w);
                 }
@@ -228,7 +379,12 @@ impl<'gc> Builder<'_, 'gc> {
         }
         // A metatable's keys tell its class and a watched holder's its
         // dependents: the helper's store does.
-        if s.as_mt().is_some() || s.is_watched() {
+        // A slot of a holder changed before is assumed by nobody.
+        let told = match slot {
+            Some(k) => s.as_mt().is_some() && mirrored(key) || s.is_watched() && !s.slot_mutable(k),
+            None => s.as_mt().is_some() || s.is_watched(),
+        };
+        if told {
             return c;
         }
         match slot {
@@ -276,7 +432,8 @@ impl<'gc> Builder<'_, 'gc> {
         }
         self.e.sites.shapes.push(ShapeRec {
             word,
-            stable: s.is_stable() && !s.is_dict(),
+            // A watched table that gained keys under code moves on again.
+            stable: s.is_stable() && !s.is_dict() && !s.grows(),
             class: class.map_or(0, MtCache::as_word),
             volatile: class.is_some_and(|c| c.is_stale() || c.is_volatile()),
             has: class.map_or(MetamethodBits::empty(), |c| c.get()),
@@ -322,10 +479,10 @@ impl<'gc> Builder<'_, 'gc> {
     /// it, up to `MAX_WALK` levels: what the region may take for the value,
     /// and the dependencies that rest on. `string`: from the strings'
     /// metatable, which has no run-time form here.
-    fn walk(&mut self, class: Option<MtCache<'gc>>, key: LuaString<'gc>, string: bool) -> Walk {
+    fn walk(&mut self, from: Start<'gc>, key: LuaString<'gc>, string: bool) -> Walk {
         let at = self.deps.len();
         let mut w = Walk::NONE;
-        w.found = self.walk_levels(class, key, &mut w);
+        w.found = self.walk_levels(from, key, &mut w);
         if string && matches!(w.found, Found::Live | Found::LiveNil) {
             w.found = Found::Helper;
         }
@@ -341,34 +498,38 @@ impl<'gc> Builder<'_, 'gc> {
         w
     }
 
-    fn walk_levels(
-        &mut self,
-        class: Option<MtCache<'gc>>,
-        key: LuaString<'gc>,
-        w: &mut Walk,
-    ) -> Found {
-        let Some(mut class) = class else {
-            return Found::Nil;
+    fn walk_levels(&mut self, from: Start<'gc>, key: LuaString<'gc>, w: &mut Walk) -> Found {
+        let (mut class, mut first) = match from {
+            Start::Class(None) => return Found::Nil,
+            Start::Class(c) => (c, None),
+            Start::Table(t) => (None, Some(t)),
         };
         for depth in 0..MAX_WALK {
-            if class.is_stale() || (class.is_volatile() && depth > 0) {
-                return Found::Helper;
-            }
-            let volatile = class.is_volatile();
-            if !volatile {
-                self.depend(Dep::Class(class, MetamethodBits::INDEX));
-            }
-            let index = class.mm(MetamethodBits::INDEX);
-            if index.is_nil() {
-                if volatile {
-                    w.class = class.as_word();
-                    return Found::LiveNil;
+            let (h, volatile) = match (first.take(), class) {
+                (Some(t), _) => (t, false),
+                (None, None) => return Found::Nil,
+                (None, Some(c)) => {
+                    if c.is_stale() || (c.is_volatile() && depth > 0) {
+                        return Found::Helper;
+                    }
+                    let volatile = c.is_volatile();
+                    if !volatile {
+                        self.depend(Dep::Class(c, MetamethodBits::INDEX));
+                    }
+                    let index = c.mm(MetamethodBits::INDEX);
+                    if index.is_nil() {
+                        if volatile {
+                            w.class = c.as_word();
+                            return Found::LiveNil;
+                        }
+                        return Found::Nil;
+                    }
+                    // A function's call is step 5's.
+                    let Some(h) = index.get_table() else {
+                        return Found::Helper;
+                    };
+                    (h, volatile)
                 }
-                return Found::Nil;
-            }
-            // A function's call is step 5's.
-            let Some(h) = index.get_table() else {
-                return Found::Helper;
             };
             let hs = h.shape();
             if hs.is_dict() {
@@ -376,10 +537,10 @@ impl<'gc> Builder<'_, 'gc> {
             }
             let slot = hs.find_slot(key);
             if volatile || !hs.is_watched() || hs.is_volatile_holder() {
-                return match slot {
-                    Some(k) if depth == 0 => {
+                return match (slot, class) {
+                    (Some(k), Some(c)) if depth == 0 => {
                         self.holder(w, h);
-                        (w.class, w.holder_shape) = (class.as_word(), hs.as_word());
+                        (w.class, w.holder_shape) = (c.as_word(), hs.as_word());
                         w.loc = SlotLoc::new(hs, k);
                         self.holder_slot = Some(hs.field(k));
                         self.shapes.push(hs);
@@ -388,30 +549,28 @@ impl<'gc> Builder<'_, 'gc> {
                     _ => Found::Helper,
                 };
             }
-            self.depend(Dep::Shape(hs, deps::SHAPE_GROUP));
-            if let Some(k) = slot {
-                if hs.slot_mutable(k) {
-                    self.holder(w, h);
-                    w.loc = SlotLoc::new(hs, k);
-                    self.holder_slot = Some(hs.field(k));
-                    return Found::Slot;
-                }
-                self.depend(Dep::Shape(hs, deps::slot_group(k)));
-                let v = h.inner().borrow().named_get(k);
-                // A nil walks on, as the interpreter's lookup does.
-                if !v.is_nil() {
-                    w.value = v.to_raw();
-                    w.set = TypeSet::of(v).bits();
-                    if TypeSet::HEAP.contains(TypeSet::of(v)) {
-                        w.index = self.pool.intern(v.to_raw());
+            // Every move of the holder but a new key's ends all its groups:
+            // a slot's covers its place and the holder's class too.
+            match slot {
+                Some(k) => {
+                    self.depend(Dep::Shape(hs, deps::slot_group(k)));
+                    if hs.slot_mutable(k) {
+                        self.holder(w, h);
+                        w.loc = SlotLoc::new(hs, k);
+                        self.holder_slot = Some(hs.field(k));
+                        return Found::Slot;
                     }
-                    return Found::Const;
+                    let v = h.inner().borrow().named_get(k);
+                    // A nil walks on, as the interpreter's lookup does.
+                    if !v.is_nil() {
+                        self.found(w, v);
+                        return Found::Const;
+                    }
                 }
+                None if hs.grows() => return Found::Helper,
+                None => self.depend(Dep::Shape(hs, deps::SHAPE_GROUP)),
             }
-            match hs.mt_cache() {
-                None => return Found::Nil,
-                Some(c) => class = c,
-            }
+            class = hs.mt_cache();
         }
         Found::Helper
     }
@@ -432,7 +591,7 @@ impl<'gc> Builder<'_, 'gc> {
         self.depend(Dep::TypeMt(cell));
         let class = cell.get().and_then(|mt| mt.inner().borrow().mt_cache());
         let mut w = match class {
-            Some(c) => self.walk(Some(c), key, true),
+            Some(c) => self.walk(Start::Class(Some(c)), key, true),
             None => Walk {
                 found: Found::Helper,
                 ..Walk::NONE
@@ -459,7 +618,7 @@ impl<'gc> Builder<'_, 'gc> {
     pub(super) fn getfield(&mut self, i: Instruction) {
         let (dst, _, ic, e) = i.abde();
         let recv = self.receiver(i);
-        let Some(site) = self.field_site(ic, e, true) else {
+        let Some(site) = self.field_site(recv, ic, e, true) else {
             return;
         };
         let s = self.state();
@@ -473,7 +632,7 @@ impl<'gc> Builder<'_, 'gc> {
         let (src, _, ic, e) = i.abde();
         let recv = self.receiver(i);
         let v = self.reg(src);
-        let Some(site) = self.field_site(ic, e, false) else {
+        let Some(site) = self.field_site(recv, ic, e, false) else {
             return;
         };
         let s = self.state();

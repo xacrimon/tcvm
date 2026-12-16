@@ -6511,3 +6511,307 @@ fn a_back_edge_of_another_shape_keeps_the_check() {
         compiles_hot(src, false, hot, hot);
     }
 }
+
+// Step 4e: globals, library fields and captured tables as constants.
+
+/// `math.floor` is a constant: a new `floor`, the old one back, another
+/// `math` and the old one back each invalidate.
+#[test]
+fn library_fields_are_constants_until_changed() {
+    let src = "local function f(n) local s = 0 for i = 1, n do s = s + math.floor(i + 0.5) end return s end
+        local out = {}
+        for k = 1, 60 do f(5) end
+        out[#out + 1] = f(5)
+        local old = math.floor
+        math.floor = function(x) return 100 end
+        out[#out + 1] = f(5)
+        math.floor = old
+        out[#out + 1] = f(5)
+        local m = math
+        math = {floor = function() return 7 end}
+        out[#out + 1] = f(5)
+        math = m
+        out[#out + 1] = f(5)
+        return table.concat(out, ' ')";
+    assert_eq!(result(src, false), "15 500 15 35 15");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// The same from a function the compiled loop calls.
+#[test]
+fn a_library_field_changed_by_the_loop_is_seen() {
+    let src = "local function poke(i) if i == 100 then math.floor = function() return 1000 end elseif i == 200 then math = {floor = function() return 5 end} end end
+        local s = 0
+        for i = 1, 300 do poke(i); s = s + math.floor(i) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "105455");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Chunks with environments of their own, and `_ENV` as a parameter.
+#[test]
+fn functions_of_other_environments_run_their_own() {
+    let src = "local src = \"local a = ... return function(n) local s = 0 for i = 1, n do s = s + get(i) + a end return s end\"
+        local g1 = load(src, 'c1', 't', {get = function(i) return i end})(1)
+        local g2 = load(src, 'c2', 't', {get = function(i) return i * 2 end})(1)
+        local s = 0
+        for k = 1, 80 do s = s + g1(4) + g2(4) end
+        local function inner(_ENV, n) local s = 0 for i = 1, n do s = s + v end return s end
+        for k = 1, 80 do s = s + inner({v = k % 2 == 0 and 1 or 2.5}, 3) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "3460.0");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Code that took a captured table for a constant, then a second closure of
+/// the function with another.
+#[test]
+fn a_closure_with_another_upvalue_invalidates() {
+    let src = "local function mk(t) return function(n) local s = 0 for i = 1, n do s = s + t.x end return s end end
+        local a = mk({x = 1})
+        local s = 0
+        for k = 1, 80 do s = s + a(5) end
+        local b = mk({x = 10})
+        for k = 1, 80 do s = s + a(5) + b(5) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "4800");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// The second closure made by the loop that calls the first.
+#[test]
+fn a_closure_made_by_the_running_loop_invalidates() {
+    let src = "local fs = {}
+        local function mk(t) return function(n) local s = 0 for i = 1, n do s = s + t.f(i) end return s end end
+        local one, two = {f = function(i) return i end}, {f = function(i) return -i end}
+        local s = 0
+        for k = 1, 300 do
+          fs[k] = mk(k < 200 and one or two)
+          s = s + fs[1](3) + fs[k](4)
+        end
+        return tostring(s)";
+    assert_eq!(result(src, false), "2780");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A differing closure past the ones compared: the code checks identity.
+#[test]
+fn a_closure_past_those_compared_is_told_by_identity() {
+    let src = "local function mk(t) return function(n) local s = 0 for i = 1, n do s = s + t.x end return s end end
+        local t = {x = 1}
+        local fs = {}
+        for k = 1, 8 do fs[k] = mk(t) end
+        fs[9] = mk({x = 100})
+        local s = 0
+        for r = 1, 60 do for k = 1, 8 do s = s + fs[k](4) end end
+        for r = 1, 60 do s = s + fs[9](4) + fs[1](4) end
+        return tostring(s)";
+    assert_eq!(result(src, false), "26160");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Globals added, removed, set again, found through a metatable, and set
+/// by `rawset` and by a computed key.
+#[test]
+fn globals_come_and_go_under_compiled_code() {
+    let src = "function hook(i) return i end
+        local function poke(i)
+          if i == 50 then fresh = 3 end
+          if i == 100 then hook = nil end
+          if i == 120 then hook = function(i) return -i end end
+          if i == 200 then setmetatable(_G, {__index = function(_, k) return k == 'later' and 9 or nil end}) end
+          if i == 250 then rawset(_G, 'later', 1000) end
+          if i == 270 then _G['hook'] = function() return 1 end end
+        end
+        local s = 0
+        for i = 1, 300 do
+          poke(i)
+          if hook then s = s + hook(i) end
+          s = s + (fresh or 0) + (later or 0)
+        end
+        setmetatable(_G, nil)
+        return tostring(s)";
+    assert_eq!(result(src, false), "28009");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// An absent global read in hot code, then globals added.
+#[test]
+fn an_absent_global_does_not_end_the_constants() {
+    let src = "local function f(n) local s = 0 for i = 1, n do if DEBUG then s = s + 1000 end s = s + math.floor(i) end return s end
+        local s = 0
+        for k = 1, 60 do s = s + f(5) end
+        other1 = 1
+        for k = 1, 60 do s = s + f(5) end
+        other2 = 2
+        for k = 1, 60 do s = s + f(5) end
+        DEBUG = true
+        return tostring(s + f(5))";
+    assert_eq!(result(src, false), "7715");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// `_G` grows into a dictionary under compiled code.
+#[test]
+fn globals_past_the_shapes_limit_stay_right() {
+    let src = "function fixed(i) return i end
+        local function f(n) local s = 0 for i = 1, n do s = s + fixed(i) + math.abs(-i) end return s end
+        local s = 0
+        for k = 1, 600 do _G['g' .. k] = k; if k % 10 == 0 then s = s + f(5) end end
+        fixed = function() return 0 end
+        return tostring(s + f(5))";
+    assert_eq!(result(src, false), "1815");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Counters in globals, then other kinds in them.
+#[test]
+fn changing_globals_are_read_and_written_inline() {
+    let src = "count, total = 0, 0.5
+        function bump(i) count = count + 1; total = total + i; return count end
+        local s = 0
+        for i = 1, 300 do s = s + bump(i) end
+        count = 'x'
+        local ok = pcall(bump, 1)
+        count = 5
+        return s .. ' ' .. count .. ' ' .. total .. ' ' .. tostring(ok) .. ' ' .. bump(2)";
+    assert_eq!(result(src, false), "45150 5 45150.5 false 6");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Slots 63 apart share a bit: a global that changes and ones that do not.
+#[test]
+fn globals_that_share_a_changed_bit_stay_right() {
+    let src = "for k = 1, 200 do _G['v' .. k] = k end
+        local s = 0
+        for i = 1, 300 do v5 = v5 + 1; v68 = i; s = s + v5 + v68 + v131 + v6 end
+        return tostring(s)";
+    assert_eq!(result(src, false), "132900");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Chains of module tables: each link replaced in turn.
+#[test]
+fn each_link_of_a_namespace_chain_invalidates() {
+    let src = "App = {utils = {}}
+        App.utils.deep = {clamp = function(x) return x > 3 and 3 or x end}
+        local M = {sub = {}} function M.f(x) return x + 1 end function M.sub.g(x) return x * 2 end
+        local function f(n) local s = 0 for i = 1, n do s = s + App.utils.deep.clamp(i) + M.f(i) + M.sub.g(i) end return s end
+        local s = 0
+        local function run() for k = 1, 60 do s = s + f(5) end end
+        run()
+        App.utils.deep.clamp = function(x) return 0 end run()
+        App.utils.deep = {clamp = function(x) return 1 end} run()
+        App.utils = {deep = {clamp = function(x) return 2 end}} run()
+        App = {utils = {deep = {clamp = function(x) return 4 end}}} run()
+        M.f = function() return 0 end run()
+        M.sub = {g = function() return 0 end} run()
+        M.extra = 1 run()
+        return tostring(s)";
+    assert_eq!(result(src, false), "23220");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A namespace the same code also reads through a register, by its shape.
+#[test]
+fn a_namespace_checked_by_shape_elsewhere() {
+    let src = "local function make() return {n = 1, f = function(x) return x end} end
+        local a = {n = 1, f = math.abs}
+        local b = {n = 2, f = math.abs}
+        local function f(t, n) local s = 0 for i = 1, n do s = s + a.f(-i) + t.n end return s end
+        local s = 0
+        for k = 1, 100 do s = s + f(k % 2 == 0 and a or b, 5) end
+        a.n = 50
+        b.f = nil; b.z = 1
+        return tostring(s + f(a, 5) + f(b, 5))";
+    assert_eq!(result(src, false), "2540");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// A captured object and closure-made ones are no namespaces: watching
+/// would end the shape they share with others.
+#[test]
+fn objects_are_not_watched() {
+    let src = "local Player = {} Player.__index = Player
+        function Player.new(x) return setmetatable({pos = {x = x}, hp = 10}, Player) end
+        function Player:hit(n) self.hp = self.hp - n return self.hp end
+        local player = Player.new(1)
+        local others = {} for i = 1, 20 do others[i] = Player.new(i) end
+        local function acct(v) local o = {v = v} o.deposit = function(n) o.v = o.v + n return o.v end return o end
+        local x, y = acct(1), acct(2)
+        local function f(n) local s = 0 for i = 1, n do s = s + player.pos.x + player:hit(1) + others[i].hp + x.deposit(1) + y.deposit(2) end return s end
+        local s = 0
+        for k = 1, 60 do s = s + f(5) end
+        player.pos = {x = 7, y = 1}
+        player.name = 'p'
+        return tostring(s + f(5))";
+    assert_eq!(result(src, false), "100680");
+    for hot in [2, 50] {
+        let stats = compiles_hot(src, false, hot, hot);
+        assert_eq!(count(&stats, "jit watched"), 0, "{stats}");
+    }
+}
+
+/// `setmetatable(_G, …)` with `__newindex` after globals were written hot.
+#[test]
+fn a_metatable_set_on_the_globals_is_seen() {
+    let src = "local log = 0
+        local function set(n) for i = 1, n do zzz = i end end
+        set(60)
+        setmetatable(_G, {__newindex = function(t, k, v) log = log + 1; rawset(t, k, v) end})
+        set(5); yyy = 1; zzz = nil; set(5)
+        setmetatable(_G, nil)
+        return log .. ' ' .. zzz";
+    assert_eq!(result(src, false), "2 5");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}
+
+/// Methods added, overridden and replaced on a class and one derived.
+#[test]
+fn methods_added_later_keep_the_others() {
+    let src = "local C = {} C.__index = C
+        function C.get(o) return o.x end
+        local D = setmetatable({}, {__index = C}) D.__index = D
+        local o, d = setmetatable({x = 1}, C), setmetatable({x = 2}, D)
+        local function f(n) local s = 0 for i = 1, n do s = s + o:get() + d:get() + (o.debug or 0) end return s end
+        local s = 0
+        local function run() for k = 1, 60 do s = s + f(5) end end
+        run()
+        C.other = 1 run()
+        D.get = function() return 50 end run()
+        C.debug = 3 run()
+        C.get = function() return 7 end run()
+        return tostring(s)";
+    assert_eq!(result(src, false), "51300");
+    for hot in [2, 50] {
+        compiles_hot(src, false, hot, hot);
+    }
+}

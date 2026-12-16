@@ -869,10 +869,30 @@ impl<'gc> TableState<'gc> {
         self.shape = to.watched_copy(mc, from.mutable_for(to), volatile);
     }
 
-    /// Watch this table, which became a class's `__index`: it moves to a shape
-    /// of its own, which no cache entry or compiled code has seen. A dict table
-    /// is not watched.
-    fn watch(&mut self, mc: &Mutation<'gc>) {
+    /// Watch this table, a namespace compiled code reads: of its slots, those
+    /// holding neither a function nor a table as changed already, since what
+    /// was stored there before is not known.
+    #[cfg(jit)]
+    pub(crate) fn watch_namespace(&mut self, mc: &Mutation<'gc>) {
+        let s = self.shape;
+        if s.is_dict() || s.is_watched() {
+            return;
+        }
+        let changed = (0..s.slot_count()).filter(|&k| {
+            let v = self.named_get(k);
+            v.get_function().is_none() && v.get_table().is_none()
+        });
+        let mutable = changed.fold(0, |m, k| m | crate::jit::deps::slot_group(k));
+        if s.is_stable() {
+            s.unstabilize(mc);
+        }
+        self.shape = s.watched_copy(mc, mutable, false);
+    }
+
+    /// Watch this table, which became a class's `__index`, or is the globals'
+    /// or a library's: it moves to a shape of its own, which no cache entry or
+    /// compiled code has seen. A dict table is not watched.
+    pub(crate) fn watch(&mut self, mc: &Mutation<'gc>) {
         let s = self.shape;
         if !s.is_dict() && !s.is_watched() {
             // Other tables may keep `s`; this one leaves it.
@@ -1351,7 +1371,12 @@ impl<'gc> TableState<'gc> {
         if !self.has_room(SlotLoc::new(new_shape, slot)) {
             self.grow_spill(ctx.mutation());
         }
-        self.set_shape(ctx.mutation(), new_shape);
+        if self.shape.is_watched() {
+            self.shape.grew(ctx.mutation(), new_shape);
+            self.shape = new_shape;
+        } else {
+            self.set_shape(ctx.mutation(), new_shape);
+        }
         self.shape.field(slot).admit(ctx.mutation(), value);
         self.named_set(slot, value);
         self.maybe_update_mt_bit(ctx.mutation(), Value::string(key), value);

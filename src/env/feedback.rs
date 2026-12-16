@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 
-use crate::dmm::{Collect, Finalization, Gc, Trace};
+use crate::dmm::{Collect, Finalization, Gc, Mutation, Trace};
 use crate::env::function::{Code, InlineCache, LuaFn, Prototype};
 use crate::env::shape::Shape;
 use crate::env::value::Value;
@@ -96,6 +96,10 @@ const VARIES: u64 = 2;
 /// Closures of a prototype `note_closure` learns from; later ones that
 /// differ are found by a failed constant guard (`set_upvalue_varies`).
 const LEARN_CLOSURES: u8 = 8;
+/// `learn` while code assumes the closures agree on an upvalue: learning
+/// goes on.
+#[cfg(jit)]
+const LEARN_ALL: u8 = u8::MAX;
 
 /// A site word: bit 0 set, inline bits above it; clear, a [`ShapeRecord`].
 const INLINE: u64 = 1;
@@ -310,15 +314,22 @@ impl<'gc> FeedbackVector<'gc> {
     /// whose address is reused reads as the same, which costs one failed
     /// constant guard.
     #[inline(always)]
-    pub(crate) fn note_closure(&self, f: LuaFn<'gc>) {
+    pub(crate) fn note_closure(&self, mc: &Mutation<'gc>, f: LuaFn<'gc>) {
         if self.learn.get() != 0 {
-            self.learn_closure(f);
+            self.learn_closure(mc, f);
         }
     }
 
     #[inline(never)]
-    fn learn_closure(&self, f: LuaFn<'gc>) {
-        self.learn.set(self.learn.get() - 1);
+    fn learn_closure(&self, mc: &Mutation<'gc>, f: LuaFn<'gc>) {
+        cfg_select! {
+            jit => {
+                if self.learn.get() != LEARN_ALL {
+                    self.learn.set(self.learn.get() - 1);
+                }
+            }
+            _ => self.learn.set(self.learn.get() - 1),
+        }
         let mut undecided = false;
         for (k, (desc, slot)) in f.proto.upvalue_desc.iter().zip(f.upvalues()).enumerate() {
             if !desc.by_value {
@@ -337,6 +348,16 @@ impl<'gc> FeedbackVector<'gc> {
                 undecided = true;
             } else if self.words[k].get() != v {
                 m.set(m.get() | VARIES << sh);
+                // Before `f` can run: the frames of other closures keep the
+                // value the code has.
+                cfg_select! {
+                    jit => {
+                        crate::jit::deps::invalidate(mc, &f.proto.upval_deps, 1 << (k % 64));
+                    }
+                    _ => {
+                        let _ = mc;
+                    }
+                }
             } else {
                 undecided = true;
             }
@@ -344,6 +365,19 @@ impl<'gc> FeedbackVector<'gc> {
         if !undecided {
             self.learn.set(0);
         }
+    }
+
+    /// Whether every closure made so far was compared (`note_closure`), so
+    /// an upvalue not known to vary has one value in all of them.
+    #[cfg(jit)]
+    pub(crate) fn compared_all(&self) -> bool {
+        self.learn.get() != 0
+    }
+
+    /// Code assumes the closures agree on an upvalue: go on comparing.
+    #[cfg(jit)]
+    pub(crate) fn keep_learning(&self) {
+        self.learn.set(LEARN_ALL);
     }
 
     /// Whether closures gave upvalue `k` different values (`note_closure`),

@@ -205,6 +205,15 @@ impl Emitter {
             return self.append(*i);
         }
         let site = self.sites.fields[i.aux as usize];
+        if site.constant.found != Found::None {
+            if get {
+                return self.inherited(&site, &site.constant, recv, state);
+            }
+            self.sites.use_deps(site.constant.deps);
+            let t = self.unboxed(recv, TypeSet::TAB);
+            self.field_case(&site, &site.cases[0], recv, t, t, v, state);
+            return Val::NONE;
+        }
         let set = self.fact(recv).set;
         let tabs = site.n > 0 && set.intersects(TypeSet::TAB);
         let strs = get && site.string.found != Found::None && set.intersects(TypeSet::STR);

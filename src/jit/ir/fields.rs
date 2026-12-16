@@ -79,13 +79,16 @@ fields! {
     // as one), as a value.
     ClassIndex crate::env::MtCache::INDEX_OFFSET, 8 Val ANY META false;
     // The frame's function, from the base: its closure under header flags.
-    FrameFn  -32,              8 Val FUN FRAME     false;
+    // It is the frame's for as long as that runs.
+    FrameFn  -32,              8 Val FUN IMMUTABLE false;
     // The frame's flags (`vm::frame::flag`), from the base.
     FrameFlags -24,            8 I64 ANY FRAME     false;
     // A Lua closure's upvalues, from the closure (the offset is the
     // runtime's, `compile::upvalues_offset`): a value, or a shared cell.
     Upval    0,                8 Val ANY IMMUTABLE true;
-    UpvalCell 0,               8 Ptr ANY IMMUTABLE true;
+    // The cell never changes, but no call's site could describe a pointer
+    // to one: it is loaded again behind a call.
+    UpvalCell 0,               8 Ptr ANY FRAME     true;
     // Where a cell's value is (a stack slot while open), and the value there.
     CellAt   crate::env::function::UpvalueCell::V_OFFSET, 8 Ptr ANY UPVAL false;
     CellValue 0,               8 Val ANY UPVAL     false;

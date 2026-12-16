@@ -87,6 +87,10 @@ pub(crate) enum Dep<'gc> {
     TypeMt(Gc<'gc, crate::lua::TypeMt<'gc>>),
     /// The slot's kind, and the shape of its tables, stay.
     Field(crate::env::shape::Field<'gc>),
+    /// The closures of the prototype agree on this by-value upvalue.
+    Upval(Gc<'gc, Prototype<'gc>>, u8),
+    /// The table, a namespace install watches, keeps these groups.
+    Table(crate::env::Table<'gc>, u64),
 }
 
 struct Builder<'a, 'gc> {
@@ -107,6 +111,9 @@ struct Builder<'a, 'gc> {
     /// and headers `invert` added; and the bytecode block each stands for.
     flow: Vec<cfg::BcBlock>,
     of: Vec<u32>,
+    /// The closure the compile is for: another of the prototype may run the
+    /// code.
+    closure: crate::env::function::LuaFn<'gc>,
     proto: Gc<'gc, Prototype<'gc>>,
     loops: Vec<RLoop>,
     /// A bytecode block's innermost loop.
@@ -142,7 +149,7 @@ pub(crate) fn build<'gc>(
     pool: &mut Pool,
     ctx: crate::Context<'gc>,
     cfg: &Cfg,
-    proto: Gc<'gc, Prototype<'gc>>,
+    closure: crate::env::function::LuaFn<'gc>,
     entry_pc: u32,
 ) -> (Vec<crate::env::Shape<'gc>>, Vec<Bc>, Vec<Dep<'gc>>) {
     let root = cfg.block_of[entry_pc as usize];
@@ -172,7 +179,8 @@ pub(crate) fn build<'gc>(
         cfg,
         flow,
         of,
-        proto,
+        closure,
+        proto: closure.proto,
         loops: Vec::new(),
         loop_of: vec![None; nb],
         heads: vec![None; nb],

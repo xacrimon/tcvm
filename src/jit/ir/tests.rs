@@ -1171,6 +1171,7 @@ mod fields {
             n: cases.len() as u8,
             cases: all,
             string: crate::jit::ir::sites::Walk::NONE,
+            constant: crate::jit::ir::sites::Walk::NONE,
             pinned: false,
             result: Fact::ANY,
         };

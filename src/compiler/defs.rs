@@ -414,6 +414,8 @@ impl<'gc> Chunk<'gc> {
                 #[cfg(jit)]
                 jit: crate::dmm::Lock::new(None),
                 #[cfg(jit)]
+                upval_deps: crate::dmm::Lock::new(None),
+                #[cfg(jit)]
                 jit_fast: std::cell::Cell::new(0),
                 closures: std::cell::Cell::new(0),
                 #[cfg(jit)]

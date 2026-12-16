@@ -499,6 +499,9 @@ pub(crate) struct Watch {
     /// A move off a shape of the table's invalidated code: the compiler
     /// guards its shape instead (as `MtCacheData::volatile`).
     volatile: Cell<bool>,
+    /// A key added to the table invalidated code assuming it absent: no
+    /// key is assumed absent from then on.
+    grows: Cell<bool>,
 }
 
 impl Watch {
@@ -508,6 +511,7 @@ impl Watch {
             on: self.on,
             mutable: Cell::new(self.mutable.get()),
             volatile: Cell::new(self.volatile.get()),
+            grows: Cell::new(self.grows.get()),
         }
     }
 }
@@ -1405,6 +1409,7 @@ impl<'gc> Shape<'gc> {
     /// with the slots `mutable` (by [`deps::slot_group`]) already changed.
     pub(crate) fn watched_copy(self, mc: &Mutation<'gc>, mutable: u64, volatile: bool) -> Self {
         let p = self.data();
+        let grows = p.watch.grows.get();
         debug_assert!(!p.is_dict);
         Shape(Gc::new(
             mc,
@@ -1428,6 +1433,7 @@ impl<'gc> Shape<'gc> {
                     on: true,
                     mutable: Cell::new(mutable),
                     volatile: Cell::new(volatile),
+                    grows: Cell::new(grows),
                 },
                 #[cfg(jit)]
                 deps: Lock::new(None),
@@ -1480,6 +1486,38 @@ impl<'gc> Shape<'gc> {
                 }
             }
         }
+    }
+
+    /// This watched shape's table moved to its child `to` by a new key: its
+    /// slots are as they were, and what assumes them follows it there; only
+    /// what assumed the keys is invalidated.
+    pub(crate) fn grew(self, mc: &Mutation<'gc>, to: Shape<'gc>) {
+        self.data().unstable.set(true);
+        cfg_select! {
+            jit => {
+                if deps::invalidate(mc, &self.0.deps, deps::SHAPE_GROUP) {
+                    to.data().watch.grows.set(true);
+                }
+                if let Some(list) = self.0.deps.get() {
+                    // A watched shape has one table, once: `to` has no list.
+                    mc.backward_barrier(Gc::erase(to.0), None);
+                    // SAFETY: the barrier is above; taking one away needs none.
+                    unsafe {
+                        to.0.deps.as_cell().set(Some(list));
+                        self.0.deps.as_cell().set(None);
+                    }
+                }
+            }
+            _ => {
+                let _ = (mc, to);
+            }
+        }
+    }
+
+    /// Whether code may not assume a key absent from this watched table.
+    #[cfg(jit)]
+    pub(crate) fn grows(self) -> bool {
+        self.data().watch.grows.get()
     }
 
     /// This watched shape's table left it: everything assumed of it is

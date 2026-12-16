@@ -436,6 +436,13 @@ impl Emitter {
         }
     }
 
+    /// `v`, if a table, is in the shape `shape` names from here on.
+    pub(crate) fn know_shape(&mut self, v: Val, shape: u8) {
+        if shape != 0 {
+            self.refine(v, Fact { shape, ..Fact::ANY });
+        }
+    }
+
     /// `v` has `fact` by its definition, if it is an instruction appended
     /// since the graph held `at`: an older one's uses may stand where the
     /// fact does not hold yet.

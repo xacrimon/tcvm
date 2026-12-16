@@ -159,7 +159,7 @@ pub(crate) fn new_closure<'gc>(
     if captured && mark {
         unsafe { frame::set_flags(base, flag::HAS_OPEN) };
     }
-    proto.feedback.note_closure(f);
+    proto.feedback.note_closure(ctx.mutation(), f);
     func
 }
 

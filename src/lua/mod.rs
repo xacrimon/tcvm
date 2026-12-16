@@ -211,7 +211,11 @@ impl Lua {
                 empty_dict_sentinel,
                 mt_classes: MtClasses::new(mc),
                 symbols,
-                globals: Table::new_with_shape(mc, root_shapes[0]),
+                globals: {
+                    let t = Table::new_with_shape(mc, root_shapes[0]);
+                    t.inner().borrow_mut(mc).watch(mc);
+                    t
+                },
                 loaded: Table::new_with_shape(mc, root_shapes[0]),
                 #[cfg(feature = "lib-package")]
                 preload: Table::new_with_shape(mc, root_shapes[0]),

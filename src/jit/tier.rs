@@ -857,23 +857,23 @@ fn site_proto<'gc>(
     }
 }
 
-/// The by-value upvalue `GETUPVAL` at `pc` reads.
+/// The by-value upvalue the instruction at `pc` reads, or indexes.
 fn upvalue_of(proto: Gc<'_, Prototype<'_>>, pc: u32) -> Option<usize> {
     // SAFETY: `pc` is an instruction of `proto`.
     let i = unsafe { *proto.code.as_ptr().add(pc as usize) };
-    (i.op() == Op::GETUPVAL).then(|| i.b() as usize)
+    matches!(
+        i.op().unquickened(),
+        Op::GETUPVAL | Op::GETTABUP | Op::SETTABUP
+    )
+    .then(|| i.b() as usize)
 }
 
 /// What a hot exit at `pc` compares with its copy from the compile
 /// (`ExitInfo::seen`) to tell whether a recompile learns something: the
-/// site's feedback, or for a `GETUPVAL` whether its upvalue varies.
+/// site's feedback, and whether the upvalue it reads varies.
 pub(crate) fn exit_seen(proto: Gc<'_, Prototype<'_>>, pc: u32) -> u64 {
-    // SAFETY: `pc` is an instruction of `proto`.
-    let i = unsafe { *proto.code.as_ptr().add(pc as usize) };
-    if i.op() == Op::GETUPVAL {
-        return proto.feedback.upvalue_varies(i.b() as usize) as u64;
-    }
-    proto.feedback.seen(pc as usize)
+    let varies = upvalue_of(proto, pc).is_some_and(|k| proto.feedback.upvalue_varies(k));
+    proto.feedback.seen(pc as usize) | (varies as u64) << 63
 }
 
 /// Whether the callee of the call at `pc`, whose guard failed, is a closure

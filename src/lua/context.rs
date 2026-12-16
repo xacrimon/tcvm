@@ -299,6 +299,7 @@ impl<'gc> Context<'gc> {
 
     /// The cell of the metatable values of `kind` share (not table or
     /// userdata).
+    #[cfg(jit)]
     pub(crate) fn type_metatable_cell(
         self,
         kind: crate::env::value::ValueKind,
@@ -499,9 +500,9 @@ impl<'gc> Context<'gc> {
         };
         let f = Function::new_lua(self.mutation(), proto, |dst| unsafe { dst.write(env) });
         // SAFETY: made a Lua closure just above.
-        proto
-            .feedback
-            .note_closure(unsafe { crate::env::function::LuaFn::from_function_unchecked(f) });
+        proto.feedback.note_closure(self.mutation(), unsafe {
+            crate::env::function::LuaFn::from_function_unchecked(f)
+        });
         Ok(f)
     }
 }

@@ -19,6 +19,9 @@ pub(crate) enum Bail {
     OutOfCode,
     /// No path does work before an exit nothing widens.
     Useless,
+    /// Watching a table ended a shape the code rests on: `compile` builds
+    /// it again.
+    Watched,
 }
 
 /// What tiering does about a bail.
@@ -36,7 +39,7 @@ impl Bail {
     pub(crate) fn action(self) -> BailAction {
         match self {
             Bail::Unsupported(_) | Bail::TooLarge => BailAction::Strike,
-            Bail::Useless => BailAction::Refuse,
+            Bail::Useless | Bail::Watched => BailAction::Refuse,
             Bail::OutOfCode => BailAction::Exhaust,
         }
     }
@@ -48,6 +51,7 @@ impl Bail {
             Bail::TooLarge => "too-large",
             Bail::OutOfCode => "out-of-code",
             Bail::Useless => "useless",
+            Bail::Watched => "watched",
         }
     }
 }
@@ -59,6 +63,7 @@ impl std::fmt::Display for Bail {
             Bail::TooLarge => write!(f, "too large"),
             Bail::OutOfCode => write!(f, "out of code memory"),
             Bail::Useless => write!(f, "no path does work before a deopt"),
+            Bail::Watched => write!(f, "a watched table's shape was used"),
         }
     }
 }
@@ -236,6 +241,59 @@ pub(crate) fn compile<'gc>(
     ctx: Context<'gc>,
     closure: LuaFn<'gc>,
     pc: u32,
+    frame: *const Value<'gc>,
+    seen: &[(u8, TypeSet)],
+) -> Result<crate::dmm::Gc<'gc, crate::jit::region::Region<'gc>>, Bail> {
+    // Each round but the last watched a table the next finds watched.
+    for _ in 0..8 {
+        match compile_once(ctx, closure, pc, frame, seen) {
+            Err(Bail::Watched) => {
+                #[cfg(feature = "tcvm-dev")]
+                (ctx.runtime().stats).count(1, || "jit rebuilt".into());
+            }
+            done => return done,
+        }
+    }
+    Err(Bail::Unsupported("tables watched without end"))
+}
+
+/// Watch the tables the code takes for namespaces. Nothing ran since the
+/// builder read them. False where the code also rests on, or compares with,
+/// a shape one of them left.
+fn watch<'gc>(
+    ctx: Context<'gc>,
+    deps: &[crate::jit::build::Dep<'gc>],
+    sites: &crate::jit::ir::sites::Sites,
+) -> bool {
+    use crate::jit::build::Dep;
+    let used = || {
+        deps.iter()
+            .zip(&sites.deps_used)
+            .filter(|(_, u)| **u)
+            .map(|(d, _)| d)
+    };
+    let mut holds = true;
+    for d in used() {
+        let &Dep::Table(t, _) = d else { continue };
+        let old = t.shape();
+        if old.is_watched() {
+            continue;
+        }
+        t.inner()
+            .borrow_mut(ctx.mutation())
+            .watch_namespace(ctx.mutation());
+        #[cfg(feature = "tcvm-dev")]
+        (ctx.runtime().stats).count(1, || "jit watched".into());
+        holds &= !sites.kept.contains(&old.as_word())
+            && !used().any(|d| matches!(d, Dep::Shape(s, _) if crate::env::Shape::ptr_eq(*s, old)));
+    }
+    holds
+}
+
+fn compile_once<'gc>(
+    ctx: Context<'gc>,
+    closure: LuaFn<'gc>,
+    pc: u32,
     _frame: *const Value<'gc>,
     _seen: &[(u8, TypeSet)],
 ) -> Result<crate::dmm::Gc<'gc, crate::jit::region::Region<'gc>>, Bail> {
@@ -272,8 +330,7 @@ pub(crate) fn compile<'gc>(
     pool.words.clear();
     high.metrics = crate::jit::layout::rt_read(ctx, crate::jit::layout::METRICS) as u64;
     high.sites.clear();
-    let (mut shapes, missing, deps) =
-        crate::jit::build::build(high, pool, ctx, &cfg, closure.proto, pc);
+    let (mut shapes, missing, deps) = crate::jit::build::build(high, pool, ctx, &cfg, closure, pc);
     #[cfg(feature = "tcvm-dev")]
     for op in missing {
         (ctx.runtime().stats).count(1, || format!("jit unsupported {}", op.name()));
@@ -312,6 +369,9 @@ pub(crate) fn compile<'gc>(
     let returns = (low.g.insts.iter()).any(|i| i.op == crate::jit::ir::ops::Op::Ret);
     if !low.g.order.iter().any(around) && !returns {
         return Err(Bail::Useless);
+    }
+    if !watch(ctx, &deps, &high.sites) {
+        return Err(Bail::Watched);
     }
     mark!(1);
     let sel = &mut scratch.selected;
@@ -520,6 +580,8 @@ pub(crate) fn compile<'gc>(
             Dep::Shape(s, groups) => (s.as_word() as usize, groups),
             Dep::TypeMt(cell) => (crate::dmm::Gc::as_ptr(cell) as usize, 1),
             Dep::Field(f) => (f.as_word() as usize, 1),
+            Dep::Upval(p, k) => (crate::dmm::Gc::as_ptr(p) as usize, 1 << (k % 64)),
+            Dep::Table(t, groups) => (t.shape().as_word() as usize, groups),
         };
         match once.iter_mut().find(|o| o.0 == at) {
             Some(o) => o.2 |= groups,
@@ -536,6 +598,11 @@ pub(crate) fn compile<'gc>(
             crate::jit::build::Dep::Shape(s, _) => s.depend(mc, region, groups),
             crate::jit::build::Dep::TypeMt(cell) => crate::lua::TypeMt::depend(cell, mc, region),
             crate::jit::build::Dep::Field(f) => f.depend(mc, region),
+            crate::jit::build::Dep::Upval(p, _) => {
+                crate::jit::deps::add(mc, p, &p.upval_deps, region, groups);
+                p.feedback.keep_learning();
+            }
+            crate::jit::build::Dep::Table(t, _) => t.shape().depend(mc, region, groups),
         }
     }
     Ok(region)
