@@ -20,9 +20,9 @@
 //! every slow-path transition.
 //!
 //! Opcodes are declared once, in the [`instructions!`] table at the bottom of
-//! this file, which generates [`Op`], the typed constructors, and the shape
-//! each opcode uses. The interpreter's handler array is indexed by `Op`, so
-//! the table is also what fixes the dispatch numbering.
+//! this file, which generates [`Op`], the typed constructors, each opcode's
+//! shape, and [`OP_INFO`]. The interpreter's handler array is indexed by `Op`,
+//! so the table is also what fixes the dispatch numbering.
 
 use std::fmt;
 
@@ -780,6 +780,50 @@ impl fmt::Debug for Instruction {
     }
 }
 
+/// One row's annotation in the ISA table.
+#[derive(Clone, Copy)]
+enum OpDecl {
+    Generic(Family, ArithKind, bool),
+    Form(usize, Op),
+    Variant(Family, Op),
+}
+
+macro_rules! op_decl {
+    (II of $of:ident) => {
+        OpDecl::Form(0, Op::$of)
+    };
+    (I of $of:ident) => {
+        OpDecl::Form(0, Op::$of)
+    };
+    (FF of $of:ident) => {
+        OpDecl::Form(1, Op::$of)
+    };
+    (F of $of:ident) => {
+        OpDecl::Form(1, Op::$of)
+    };
+    (IF of $of:ident) => {
+        OpDecl::Form(2, Op::$of)
+    };
+    (FI of $of:ident) => {
+        OpDecl::Form(3, Op::$of)
+    };
+    (NN of $of:ident) => {
+        OpDecl::Form(4, Op::$of)
+    };
+    ($family:ident of $of:ident) => {
+        OpDecl::Variant(Family::$family, Op::$of)
+    };
+    ($family:ident) => {
+        OpDecl::Generic(Family::$family, ArithKind::None, false)
+    };
+    ($family:ident $kind:ident) => {
+        OpDecl::Generic(Family::$family, ArithKind::$kind, false)
+    };
+    ($family:ident $kind:ident reversed) => {
+        OpDecl::Generic(Family::$family, ArithKind::$kind, true)
+    };
+}
+
 /// The ISA table: one row per opcode, giving its dispatch number, name,
 /// constructor, operand shape, and the name and type of each operand.
 ///
@@ -787,10 +831,21 @@ impl fmt::Debug for Instruction {
 /// the shape metadata; the interpreter builds its handler array with
 /// [`Op::table`], which requires exactly one row per opcode, so a missing
 /// handler is a build error.
+///
+/// A row may end in a bracketed annotation, its entry in [`OP_INFO`]:
+///
+/// - `[Family (Kind reversed?)?]`: a generic opcode of a family.
+/// - `[Slot of OP]`: the specialized form in `forms[Slot]` of `OP`, whose
+///   entry it shares. Slots are `II FF IF FI NN` for register operands and
+///   `I F IF` for an immediate one.
+/// - `[Family of OP]`: another variant of `OP`, in no slot.
+///
+/// Without one, an opcode is its own generic, of `Family::None`.
 macro_rules! instructions {
     ($(
         $(#[$meta:meta])*
         $num:literal $op:ident $ctor:ident $shape:ident { $($field:ident : $fty:ty),* $(,)? }
+        $([$($info:tt)*])?
     )*) => {
         /// Opcode numbers. Contiguous from zero — the interpreter indexes its
         /// handler array with `op as usize`.
@@ -864,6 +919,11 @@ macro_rules! instructions {
             }
         };
 
+        /// The annotated rows.
+        const OP_DECLS: &[(Op, OpDecl)] = &[
+            $($((Op::$op, op_decl!($($info)*)),)?)*
+        ];
+
         impl Instruction {
             $(
                 $(#[$meta])*
@@ -899,18 +959,18 @@ instructions! {
 
     /// `R[dst]` = a new table made from `templates[template]`.
     0x0c NEWTABLE   newtable    Ad    { dst: Reg, template: TemplateIdx }
-    0x0d ADD        add         Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x0e SUB        sub         Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x0f MUL        mul         Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x10 MOD        mod_        Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x11 POW        pow         Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x12 DIV        div         Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x13 IDIV       idiv        Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x14 BAND       band        Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x15 BOR        bor         Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x16 BXOR       bxor        Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x17 SHL        shl         Abc   { dst: Reg, lhs: Reg, rhs: Reg }
-    0x18 SHR        shr         Abc   { dst: Reg, lhs: Reg, rhs: Reg }
+    0x0d ADD        add         Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegArith Add]
+    0x0e SUB        sub         Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegArith Sub]
+    0x0f MUL        mul         Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegArith Mul]
+    0x10 MOD        mod_        Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegArith Mod]
+    0x11 POW        pow         Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegArith Pow]
+    0x12 DIV        div         Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegArith Div]
+    0x13 IDIV       idiv        Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegArith IDiv]
+    0x14 BAND       band        Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegBit BAnd]
+    0x15 BOR        bor         Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegBit BOr]
+    0x16 BXOR       bxor        Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegBit BXor]
+    0x17 SHL        shl         Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegBit Shl]
+    0x18 SHR        shr         Abc   { dst: Reg, lhs: Reg, rhs: Reg } [RegBit Shr]
     0x19 UNM        unm         Ab    { dst: Reg, src: Reg }
     0x1a BNOT       bnot        Ab    { dst: Reg, src: Reg }
     0x1b NOT        not         Ab    { dst: Reg, src: Reg }
@@ -927,26 +987,26 @@ instructions! {
     // `Op::branch_sense`. `JNLT a b` is not `JLE b a`: they differ on NaN and
     // in the metamethod they call.
 
-    0x21 JEQ        jeq         AbImm { lhs: Reg, rhs: Reg, offset: Offset }
-    0x22 JNEQ       jneq        AbImm { lhs: Reg, rhs: Reg, offset: Offset }
-    0x23 JLT        jlt         AbImm { lhs: Reg, rhs: Reg, offset: Offset }
-    0x24 JNLT       jnlt        AbImm { lhs: Reg, rhs: Reg, offset: Offset }
-    0x25 JLE        jle         AbImm { lhs: Reg, rhs: Reg, offset: Offset }
-    0x26 JNLE       jnle        AbImm { lhs: Reg, rhs: Reg, offset: Offset }
+    0x21 JEQ        jeq         AbImm { lhs: Reg, rhs: Reg, offset: Offset } [CmpReg]
+    0x22 JNEQ       jneq        AbImm { lhs: Reg, rhs: Reg, offset: Offset } [CmpReg]
+    0x23 JLT        jlt         AbImm { lhs: Reg, rhs: Reg, offset: Offset } [CmpReg]
+    0x24 JNLT       jnlt        AbImm { lhs: Reg, rhs: Reg, offset: Offset } [CmpReg]
+    0x25 JLE        jle         AbImm { lhs: Reg, rhs: Reg, offset: Offset } [CmpReg]
+    0x26 JNLE       jnle        AbImm { lhs: Reg, rhs: Reg, offset: Offset } [CmpReg]
 
     // `R[src] <cmp> imm`. `GT`/`GE` are the swapped `LT`/`LE`, so a literal on
     // either side compiles to one of these. Equality never consults `__eq`.
 
     0x27 JEQI       jeqi        AhImm { src: Reg, imm: CmpImm, offset: Offset }
     0x28 JNEQI      jneqi       AhImm { src: Reg, imm: CmpImm, offset: Offset }
-    0x29 JLTI       jlti        AhImm { src: Reg, imm: CmpImm, offset: Offset }
-    0x2a JNLTI      jnlti       AhImm { src: Reg, imm: CmpImm, offset: Offset }
-    0x2b JLEI       jlei        AhImm { src: Reg, imm: CmpImm, offset: Offset }
-    0x2c JNLEI      jnlei       AhImm { src: Reg, imm: CmpImm, offset: Offset }
-    0x2d JGTI       jgti        AhImm { src: Reg, imm: CmpImm, offset: Offset }
-    0x2e JNGTI      jngti       AhImm { src: Reg, imm: CmpImm, offset: Offset }
-    0x2f JGEI       jgei        AhImm { src: Reg, imm: CmpImm, offset: Offset }
-    0x30 JNGEI      jngei       AhImm { src: Reg, imm: CmpImm, offset: Offset }
+    0x29 JLTI       jlti        AhImm { src: Reg, imm: CmpImm, offset: Offset } [CmpImm]
+    0x2a JNLTI      jnlti       AhImm { src: Reg, imm: CmpImm, offset: Offset } [CmpImm]
+    0x2b JLEI       jlei        AhImm { src: Reg, imm: CmpImm, offset: Offset } [CmpImm]
+    0x2c JNLEI      jnlei       AhImm { src: Reg, imm: CmpImm, offset: Offset } [CmpImm]
+    0x2d JGTI       jgti        AhImm { src: Reg, imm: CmpImm, offset: Offset } [CmpImm]
+    0x2e JNGTI      jngti       AhImm { src: Reg, imm: CmpImm, offset: Offset } [CmpImm]
+    0x2f JGEI       jgei        AhImm { src: Reg, imm: CmpImm, offset: Offset } [CmpImm]
+    0x30 JNGEI      jngei       AhImm { src: Reg, imm: CmpImm, offset: Offset } [CmpImm]
 
     // `R[src] == K[key]`, a string: identity, as strings are interned.
 
@@ -997,25 +1057,25 @@ instructions! {
     // Invariants the handlers rely on: `MODI`/`IDIVI` never carry a zero integer
     // immediate; the bitwise forms only carry integer immediates.
 
-    0x47 ADDI       addi        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x48 SUBI       subi        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x49 MULI       muli        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x4a MODI       modi        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x4b POWI       powi        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x4c DIVI       divi        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x4d IDIVI      idivi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x4e BANDI      bandi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x4f BORI       bori        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x50 BXORI      bxori       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x51 SHLI       shli        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x52 SHRI       shri        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x53 RSUBI      rsubi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x54 RMODI      rmodi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x55 RPOWI      rpowi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x56 RDIVI      rdivi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x57 RIDIVI     ridivi      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x58 RSHLI      rshli       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x59 RSHRI      rshri       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
+    0x47 ADDI       addi        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith Add]
+    0x48 SUBI       subi        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith Sub]
+    0x49 MULI       muli        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith Mul]
+    0x4a MODI       modi        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith Mod]
+    0x4b POWI       powi        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith Pow]
+    0x4c DIVI       divi        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith Div]
+    0x4d IDIVI      idivi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith IDiv]
+    0x4e BANDI      bandi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmBit BAnd]
+    0x4f BORI       bori        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmBit BOr]
+    0x50 BXORI      bxori       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmBit BXor]
+    0x51 SHLI       shli        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmBit Shl]
+    0x52 SHRI       shri        AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmBit Shr]
+    0x53 RSUBI      rsubi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith Sub reversed]
+    0x54 RMODI      rmodi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith Mod reversed]
+    0x55 RPOWI      rpowi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith Pow reversed]
+    0x56 RDIVI      rdivi       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith Div reversed]
+    0x57 RIDIVI     ridivi      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith IDiv reversed]
+    0x58 RSHLI      rshli       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmBit Shl reversed]
+    0x59 RSHRI      rshri       AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmBit Shr reversed]
 
     0x5a RETURN0    ret0        Nil   { }
     0x5b RETURN1    ret1        A     { value: Reg }
@@ -1028,26 +1088,26 @@ instructions! {
     // lacks (`_ABSENT`), a slot in the `__index` table (`_PROTO`), an added
     // key (`_TRANS`). Same operands as the generic form; every miss refills.
 
-    0x5c GETFIELD_INL     getfield_inl    Abde { dst: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x5d GETFIELD_AUX     getfield_aux    Abde { dst: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x5e GETFIELD_ABSENT  getfield_absent Abde { dst: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x5f GETFIELD_PROTO   getfield_proto  Abde { dst: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x60 GETTABUP_INL     gettabup_inl    Abde { dst: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }
-    0x61 GETTABUP_AUX     gettabup_aux    Abde { dst: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }
-    0x62 GETTABUP_ABSENT  gettabup_absent Abde { dst: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }
-    0x63 GETTABUP_PROTO   gettabup_proto  Abde { dst: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }
-    0x64 SELF_INL         self_inl        Abde { dst: Reg, object: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x65 SELF_AUX         self_aux        Abde { dst: Reg, object: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x66 SELF_ABSENT      self_absent     Abde { dst: Reg, object: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x67 SELF_PROTO       self_proto      Abde { dst: Reg, object: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x68 SETFIELD_INL     setfield_inl    Abde { src: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x69 SETFIELD_AUX     setfield_aux    Abde { src: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x6a SETFIELD_TRANS   setfield_trans  Abde { src: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x6b SETFIELD_ABSENT  setfield_absent Abde { src: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }
-    0x6c SETTABUP_INL     settabup_inl    Abde { src: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }
-    0x6d SETTABUP_AUX     settabup_aux    Abde { src: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }
-    0x6e SETTABUP_TRANS   settabup_trans  Abde { src: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }
-    0x6f SETTABUP_ABSENT  settabup_absent Abde { src: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }
+    0x5c GETFIELD_INL     getfield_inl    Abde { dst: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }  [Field of GETFIELD]
+    0x5d GETFIELD_AUX     getfield_aux    Abde { dst: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }  [Field of GETFIELD]
+    0x5e GETFIELD_ABSENT  getfield_absent Abde { dst: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }  [Field of GETFIELD]
+    0x5f GETFIELD_PROTO   getfield_proto  Abde { dst: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }  [Field of GETFIELD]
+    0x60 GETTABUP_INL     gettabup_inl    Abde { dst: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }      [Field of GETTABUP]
+    0x61 GETTABUP_AUX     gettabup_aux    Abde { dst: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }      [Field of GETTABUP]
+    0x62 GETTABUP_ABSENT  gettabup_absent Abde { dst: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }      [Field of GETTABUP]
+    0x63 GETTABUP_PROTO   gettabup_proto  Abde { dst: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }      [Field of GETTABUP]
+    0x64 SELF_INL         self_inl        Abde { dst: Reg, object: Reg, slot: SlotIdx, key_idx: KIdx } [Field of SELF]
+    0x65 SELF_AUX         self_aux        Abde { dst: Reg, object: Reg, slot: SlotIdx, key_idx: KIdx } [Field of SELF]
+    0x66 SELF_ABSENT      self_absent     Abde { dst: Reg, object: Reg, slot: SlotIdx, key_idx: KIdx } [Field of SELF]
+    0x67 SELF_PROTO       self_proto      Abde { dst: Reg, object: Reg, slot: SlotIdx, key_idx: KIdx } [Field of SELF]
+    0x68 SETFIELD_INL     setfield_inl    Abde { src: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }  [Field of SETFIELD]
+    0x69 SETFIELD_AUX     setfield_aux    Abde { src: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }  [Field of SETFIELD]
+    0x6a SETFIELD_TRANS   setfield_trans  Abde { src: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }  [Field of SETFIELD]
+    0x6b SETFIELD_ABSENT  setfield_absent Abde { src: Reg, table: Reg, slot: SlotIdx, key_idx: KIdx }  [Field of SETFIELD]
+    0x6c SETTABUP_INL     settabup_inl    Abde { src: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }      [Field of SETTABUP]
+    0x6d SETTABUP_AUX     settabup_aux    Abde { src: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }      [Field of SETTABUP]
+    0x6e SETTABUP_TRANS   settabup_trans  Abde { src: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }      [Field of SETTABUP]
+    0x6f SETTABUP_ABSENT  settabup_absent Abde { src: Reg, idx: UpIdx, slot: SlotIdx, key: KIdx }      [Field of SETTABUP]
 
     // --- shared-cell upvalue forms ------------------------------------------
     //
@@ -1077,114 +1137,114 @@ instructions! {
 
     /// A register-form binary op whose `lhs` is a table with the metamethod;
     /// the original opcode is in `e`'s low byte.
-    0x75 ARITH_MM     arith_mm    Abc    { dst: Reg, lhs: Reg, rhs: Reg }
+    0x75 ARITH_MM     arith_mm    Abc    { dst: Reg, lhs: Reg, rhs: Reg } [RegArith]
     /// As `ARITH_MM`, the metamethod from `rhs`, a table, and `lhs` a number.
-    0x76 ARITH_MM_R   arith_mm_r  Abc    { dst: Reg, lhs: Reg, rhs: Reg }
+    0x76 ARITH_MM_R   arith_mm_r  Abc    { dst: Reg, lhs: Reg, rhs: Reg } [RegArith of ARITH_MM]
     /// An immediate-form op whose register operand is a table with the
     /// metamethod: `c` bits 4..7 index `IMM_ARITH_OPS` for the original opcode.
-    0x77 ARITH_MMI    arith_mmi   AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
+    0x77 ARITH_MMI    arith_mmi   AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [ImmArith]
 
     /// `R[dst] = imm`, a small integer, and `R[dst .. dst+count) = nil`.
     0x78 LOADI        loadi       AImm   { dst: Reg, imm: i32 }
     0x79 LOADNIL      loadnil     Ab     { dst: Reg, count: u8 }
 
     // Register arithmetic: both small, both float, small/float, float/small.
-    0x7a ADD_II       add_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x7b SUB_II       sub_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x7c MUL_II       mul_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x7d MOD_II       mod_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x7e IDIV_II      idiv_ii     Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x7f DIV_II       div_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x80 ADD_FF       add_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x81 SUB_FF       sub_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x82 MUL_FF       mul_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x83 MOD_FF       mod_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x84 POW_FF       pow_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x85 DIV_FF       div_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x86 IDIV_FF      idiv_ff     Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x87 ADD_IF       add_if      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x88 SUB_IF       sub_if      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x89 MUL_IF       mul_if      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x8a DIV_IF       div_if      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x8b ADD_FI       add_fi      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x8c SUB_FI       sub_fi      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x8d MUL_FI       mul_fi      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x8e DIV_FI       div_fi      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
+    0x7a ADD_II       add_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of ADD]
+    0x7b SUB_II       sub_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of SUB]
+    0x7c MUL_II       mul_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of MUL]
+    0x7d MOD_II       mod_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of MOD]
+    0x7e IDIV_II      idiv_ii     Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of IDIV]
+    0x7f DIV_II       div_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of DIV]
+    0x80 ADD_FF       add_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FF of ADD]
+    0x81 SUB_FF       sub_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FF of SUB]
+    0x82 MUL_FF       mul_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FF of MUL]
+    0x83 MOD_FF       mod_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FF of MOD]
+    0x84 POW_FF       pow_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FF of POW]
+    0x85 DIV_FF       div_ff      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FF of DIV]
+    0x86 IDIV_FF      idiv_ff     Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FF of IDIV]
+    0x87 ADD_IF       add_if      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [IF of ADD]
+    0x88 SUB_IF       sub_if      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [IF of SUB]
+    0x89 MUL_IF       mul_if      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [IF of MUL]
+    0x8a DIV_IF       div_if      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [IF of DIV]
+    0x8b ADD_FI       add_fi      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FI of ADD]
+    0x8c SUB_FI       sub_fi      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FI of SUB]
+    0x8d MUL_FI       mul_fi      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FI of MUL]
+    0x8e DIV_FI       div_fi      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [FI of DIV]
 
     // Register bitwise: both small.
-    0x8f BAND_II      band_ii     Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x90 BOR_II       bor_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x91 BXOR_II      bxor_ii     Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x92 SHL_II       shl_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0x93 SHR_II       shr_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
+    0x8f BAND_II      band_ii     Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of BAND]
+    0x90 BOR_II       bor_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of BOR]
+    0x91 BXOR_II      bxor_ii     Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of BXOR]
+    0x92 SHL_II       shl_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of SHL]
+    0x93 SHR_II       shr_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [II of SHR]
 
     // Immediate arithmetic: small register with an integer immediate (`_I`),
     // float register (`_F`), small register with a float result (`_IF`).
-    0x94 ADDI_I       addi_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x95 SUBI_I       subi_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x96 MULI_I       muli_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x97 MODI_I       modi_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x98 IDIVI_I      idivi_i     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x99 RSUBI_I      rsubi_i     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x9a ADDI_F       addi_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x9b SUBI_F       subi_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x9c MULI_F       muli_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x9d MODI_F       modi_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x9e IDIVI_F      idivi_f     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0x9f RSUBI_F      rsubi_f     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xa0 POWI_F       powi_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xa1 DIVI_F       divi_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xa2 RDIVI_F      rdivi_f     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xa3 ADDI_IF      addi_if     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xa4 SUBI_IF      subi_if     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xa5 MULI_IF      muli_if     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xa6 DIVI_IF      divi_if     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xa7 RDIVI_IF     rdivi_if    AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
+    0x94 ADDI_I       addi_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of ADDI]
+    0x95 SUBI_I       subi_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of SUBI]
+    0x96 MULI_I       muli_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of MULI]
+    0x97 MODI_I       modi_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of MODI]
+    0x98 IDIVI_I      idivi_i     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of IDIVI]
+    0x99 RSUBI_I      rsubi_i     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of RSUBI]
+    0x9a ADDI_F       addi_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [F of ADDI]
+    0x9b SUBI_F       subi_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [F of SUBI]
+    0x9c MULI_F       muli_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [F of MULI]
+    0x9d MODI_F       modi_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [F of MODI]
+    0x9e IDIVI_F      idivi_f     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [F of IDIVI]
+    0x9f RSUBI_F      rsubi_f     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [F of RSUBI]
+    0xa0 POWI_F       powi_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [F of POWI]
+    0xa1 DIVI_F       divi_f      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [F of DIVI]
+    0xa2 RDIVI_F      rdivi_f     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [F of RDIVI]
+    0xa3 ADDI_IF      addi_if     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [IF of ADDI]
+    0xa4 SUBI_IF      subi_if     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [IF of SUBI]
+    0xa5 MULI_IF      muli_if     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [IF of MULI]
+    0xa6 DIVI_IF      divi_if     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [IF of DIVI]
+    0xa7 RDIVI_IF     rdivi_if    AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [IF of RDIVI]
 
     // Immediate bitwise: small register.
-    0xa8 BANDI_I      bandi_i     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xa9 BORI_I       bori_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xaa BXORI_I      bxori_i     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xab SHLI_I       shli_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xac SHRI_I       shri_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
+    0xa8 BANDI_I      bandi_i     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of BANDI]
+    0xa9 BORI_I       bori_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of BORI]
+    0xaa BXORI_I      bxori_i     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of BXORI]
+    0xab SHLI_I       shli_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of SHLI]
+    0xac SHRI_I       shri_i      AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [I of SHRI]
 
     // Power with small integers has a float result: forms beyond section 12.3.
-    0xad POW_II       pow_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0xae POWI_IF      powi_if     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
-    0xaf RPOWI_IF     rpowi_if    AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm }
+    0xad POW_II       pow_ii      Abc    { dst: Reg, lhs: Reg, rhs: Reg }                [II of POW]
+    0xae POWI_IF      powi_if     AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [IF of POWI]
+    0xaf RPOWI_IF     rpowi_if    AbcImm { dst: Reg, src: Reg, flipped: bool, imm: Imm } [IF of RPOWI]
 
     // Any inline numbers, int-int with an integer result: what a register
     // site whose operand kinds keep changing takes instead of locking.
-    0xb0 ADD_NN       add_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0xb1 SUB_NN       sub_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0xb2 MUL_NN       mul_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0xb3 MOD_NN       mod_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0xb4 POW_NN       pow_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0xb5 DIV_NN       div_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg }
-    0xb6 IDIV_NN      idiv_nn     Abc    { dst: Reg, lhs: Reg, rhs: Reg }
+    0xb0 ADD_NN       add_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [NN of ADD]
+    0xb1 SUB_NN       sub_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [NN of SUB]
+    0xb2 MUL_NN       mul_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [NN of MUL]
+    0xb3 MOD_NN       mod_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [NN of MOD]
+    0xb4 POW_NN       pow_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [NN of POW]
+    0xb5 DIV_NN       div_nn      Abc    { dst: Reg, lhs: Reg, rhs: Reg } [NN of DIV]
+    0xb6 IDIV_NN      idiv_nn     Abc    { dst: Reg, lhs: Reg, rhs: Reg } [NN of IDIV]
 
     // Compares: both small for the register forms, a float register
     // for the immediate ones.
-    0xb7 JLT_II       jlt_ii      AbImm  { lhs: Reg, rhs: Reg, offset: Offset }
-    0xb8 JNLT_II      jnlt_ii     AbImm  { lhs: Reg, rhs: Reg, offset: Offset }
-    0xb9 JLE_II       jle_ii      AbImm  { lhs: Reg, rhs: Reg, offset: Offset }
-    0xba JNLE_II      jnle_ii     AbImm  { lhs: Reg, rhs: Reg, offset: Offset }
-    0xbb JEQ_II       jeq_ii      AbImm  { lhs: Reg, rhs: Reg, offset: Offset }
-    0xbc JNEQ_II      jneq_ii     AbImm  { lhs: Reg, rhs: Reg, offset: Offset }
-    0xbd JLTI_F       jlti_f      AhImm  { src: Reg, imm: CmpImm, offset: Offset }
-    0xbe JNLTI_F      jnlti_f     AhImm  { src: Reg, imm: CmpImm, offset: Offset }
-    0xbf JLEI_F       jlei_f      AhImm  { src: Reg, imm: CmpImm, offset: Offset }
-    0xc0 JNLEI_F      jnlei_f     AhImm  { src: Reg, imm: CmpImm, offset: Offset }
-    0xc1 JGTI_F       jgti_f      AhImm  { src: Reg, imm: CmpImm, offset: Offset }
-    0xc2 JNGTI_F      jngti_f     AhImm  { src: Reg, imm: CmpImm, offset: Offset }
-    0xc3 JGEI_F       jgei_f      AhImm  { src: Reg, imm: CmpImm, offset: Offset }
-    0xc4 JNGEI_F      jngei_f     AhImm  { src: Reg, imm: CmpImm, offset: Offset }
+    0xb7 JLT_II       jlt_ii      AbImm  { lhs: Reg, rhs: Reg, offset: Offset }    [II of JLT]
+    0xb8 JNLT_II      jnlt_ii     AbImm  { lhs: Reg, rhs: Reg, offset: Offset }    [II of JNLT]
+    0xb9 JLE_II       jle_ii      AbImm  { lhs: Reg, rhs: Reg, offset: Offset }    [II of JLE]
+    0xba JNLE_II      jnle_ii     AbImm  { lhs: Reg, rhs: Reg, offset: Offset }    [II of JNLE]
+    0xbb JEQ_II       jeq_ii      AbImm  { lhs: Reg, rhs: Reg, offset: Offset }    [II of JEQ]
+    0xbc JNEQ_II      jneq_ii     AbImm  { lhs: Reg, rhs: Reg, offset: Offset }    [II of JNEQ]
+    0xbd JLTI_F       jlti_f      AhImm  { src: Reg, imm: CmpImm, offset: Offset } [F of JLTI]
+    0xbe JNLTI_F      jnlti_f     AhImm  { src: Reg, imm: CmpImm, offset: Offset } [F of JNLTI]
+    0xbf JLEI_F       jlei_f      AhImm  { src: Reg, imm: CmpImm, offset: Offset } [F of JLEI]
+    0xc0 JNLEI_F      jnlei_f     AhImm  { src: Reg, imm: CmpImm, offset: Offset } [F of JNLEI]
+    0xc1 JGTI_F       jgti_f      AhImm  { src: Reg, imm: CmpImm, offset: Offset } [F of JGTI]
+    0xc2 JNGTI_F      jngti_f     AhImm  { src: Reg, imm: CmpImm, offset: Offset } [F of JNGTI]
+    0xc3 JGEI_F       jgei_f      AhImm  { src: Reg, imm: CmpImm, offset: Offset } [F of JGEI]
+    0xc4 JNGEI_F      jngei_f     AhImm  { src: Reg, imm: CmpImm, offset: Offset } [F of JNGEI]
 
     // Loops: written by the prep instruction, guarded, no counter.
-    0xc5 FORLOOP_I    forloop_i   AImm   { base: Reg, offset: Offset }
-    0xc6 FORLOOP_F    forloop_f   AImm   { base: Reg, offset: Offset }
-    0xc7 TFORCALL_NEXT   tforcall_next   Ab { base: Reg, count: u8 }
-    0xc8 TFORCALL_IPAIRS tforcall_ipairs Ab { base: Reg, count: u8 }
+    0xc5 FORLOOP_I    forloop_i   AImm   { base: Reg, offset: Offset } [Loop of FORLOOP]
+    0xc6 FORLOOP_F    forloop_f   AImm   { base: Reg, offset: Offset } [Loop of FORLOOP]
+    0xc7 TFORCALL_NEXT   tforcall_next   Ab { base: Reg, count: u8 }   [Loop of TFORCALL]
+    0xc8 TFORCALL_IPAIRS tforcall_ipairs Ab { base: Reg, count: u8 }   [Loop of TFORCALL]
 
     // CALL with the callee in `src` rather than `func`: the
     // compiler's fusion of the MOVE that fills the function slot of a call
@@ -1307,944 +1367,16 @@ pub const IMM_ARITH_OPS: [Op; 16] = [
 /// How many of [`IMM_ARITH_OPS`] are real.
 pub const IMM_ARITH_COUNT: usize = 12;
 
-const fn op_info(op: Op) -> OpInfo {
-    match op {
-        Op::ADD => OpInfo {
-            generic: Op::ADD,
-            family: Family::RegArith,
-            kind: ArithKind::Add,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [
-                Some(Op::ADD_II),
-                Some(Op::ADD_FF),
-                Some(Op::ADD_IF),
-                Some(Op::ADD_FI),
-                Some(Op::ADD_NN),
-            ],
-        },
-        Op::SUB => OpInfo {
-            generic: Op::SUB,
-            family: Family::RegArith,
-            kind: ArithKind::Sub,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [
-                Some(Op::SUB_II),
-                Some(Op::SUB_FF),
-                Some(Op::SUB_IF),
-                Some(Op::SUB_FI),
-                Some(Op::SUB_NN),
-            ],
-        },
-        Op::MUL => OpInfo {
-            generic: Op::MUL,
-            family: Family::RegArith,
-            kind: ArithKind::Mul,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [
-                Some(Op::MUL_II),
-                Some(Op::MUL_FF),
-                Some(Op::MUL_IF),
-                Some(Op::MUL_FI),
-                Some(Op::MUL_NN),
-            ],
-        },
-        Op::MOD => OpInfo {
-            generic: Op::MOD,
-            family: Family::RegArith,
-            kind: ArithKind::Mod,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [
-                Some(Op::MOD_II),
-                Some(Op::MOD_FF),
-                None,
-                None,
-                Some(Op::MOD_NN),
-            ],
-        },
-        Op::POW => OpInfo {
-            generic: Op::POW,
-            family: Family::RegArith,
-            kind: ArithKind::Pow,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [
-                Some(Op::POW_II),
-                Some(Op::POW_FF),
-                None,
-                None,
-                Some(Op::POW_NN),
-            ],
-        },
-        Op::DIV => OpInfo {
-            generic: Op::DIV,
-            family: Family::RegArith,
-            kind: ArithKind::Div,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [
-                Some(Op::DIV_II),
-                Some(Op::DIV_FF),
-                Some(Op::DIV_IF),
-                Some(Op::DIV_FI),
-                Some(Op::DIV_NN),
-            ],
-        },
-        Op::IDIV => OpInfo {
-            generic: Op::IDIV,
-            family: Family::RegArith,
-            kind: ArithKind::IDiv,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [
-                Some(Op::IDIV_II),
-                Some(Op::IDIV_FF),
-                None,
-                None,
-                Some(Op::IDIV_NN),
-            ],
-        },
-        Op::BAND => OpInfo {
-            generic: Op::BAND,
-            family: Family::RegBit,
-            kind: ArithKind::BAnd,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [Some(Op::BAND_II), None, None, None, None],
-        },
-        Op::BOR => OpInfo {
-            generic: Op::BOR,
-            family: Family::RegBit,
-            kind: ArithKind::BOr,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [Some(Op::BOR_II), None, None, None, None],
-        },
-        Op::BXOR => OpInfo {
-            generic: Op::BXOR,
-            family: Family::RegBit,
-            kind: ArithKind::BXor,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [Some(Op::BXOR_II), None, None, None, None],
-        },
-        Op::SHL => OpInfo {
-            generic: Op::SHL,
-            family: Family::RegBit,
-            kind: ArithKind::Shl,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [Some(Op::SHL_II), None, None, None, None],
-        },
-        Op::SHR => OpInfo {
-            generic: Op::SHR,
-            family: Family::RegBit,
-            kind: ArithKind::Shr,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [Some(Op::SHR_II), None, None, None, None],
-        },
-        Op::ADDI => OpInfo {
-            generic: Op::ADDI,
-            family: Family::ImmArith,
-            kind: ArithKind::Add,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [
-                Some(Op::ADDI_I),
-                Some(Op::ADDI_F),
-                Some(Op::ADDI_IF),
-                None,
-                None,
-            ],
-        },
-        Op::SUBI => OpInfo {
-            generic: Op::SUBI,
-            family: Family::ImmArith,
-            kind: ArithKind::Sub,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [
-                Some(Op::SUBI_I),
-                Some(Op::SUBI_F),
-                Some(Op::SUBI_IF),
-                None,
-                None,
-            ],
-        },
-        Op::MULI => OpInfo {
-            generic: Op::MULI,
-            family: Family::ImmArith,
-            kind: ArithKind::Mul,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [
-                Some(Op::MULI_I),
-                Some(Op::MULI_F),
-                Some(Op::MULI_IF),
-                None,
-                None,
-            ],
-        },
-        Op::MODI => OpInfo {
-            generic: Op::MODI,
-            family: Family::ImmArith,
-            kind: ArithKind::Mod,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [Some(Op::MODI_I), Some(Op::MODI_F), None, None, None],
-        },
-        Op::POWI => OpInfo {
-            generic: Op::POWI,
-            family: Family::ImmArith,
-            kind: ArithKind::Pow,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [None, Some(Op::POWI_F), Some(Op::POWI_IF), None, None],
-        },
-        Op::DIVI => OpInfo {
-            generic: Op::DIVI,
-            family: Family::ImmArith,
-            kind: ArithKind::Div,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [None, Some(Op::DIVI_F), Some(Op::DIVI_IF), None, None],
-        },
-        Op::IDIVI => OpInfo {
-            generic: Op::IDIVI,
-            family: Family::ImmArith,
-            kind: ArithKind::IDiv,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [Some(Op::IDIVI_I), Some(Op::IDIVI_F), None, None, None],
-        },
-        Op::RSUBI => OpInfo {
-            generic: Op::RSUBI,
-            family: Family::ImmArith,
-            kind: ArithKind::Sub,
-            reversed: true,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [Some(Op::RSUBI_I), Some(Op::RSUBI_F), None, None, None],
-        },
-        Op::RMODI => OpInfo {
-            generic: Op::RMODI,
-            family: Family::ImmArith,
-            kind: ArithKind::Mod,
-            reversed: true,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [None, None, None, None, None],
-        },
-        Op::RPOWI => OpInfo {
-            generic: Op::RPOWI,
-            family: Family::ImmArith,
-            kind: ArithKind::Pow,
-            reversed: true,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [None, None, Some(Op::RPOWI_IF), None, None],
-        },
-        Op::RDIVI => OpInfo {
-            generic: Op::RDIVI,
-            family: Family::ImmArith,
-            kind: ArithKind::Div,
-            reversed: true,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [None, Some(Op::RDIVI_F), Some(Op::RDIVI_IF), None, None],
-        },
-        Op::RIDIVI => OpInfo {
-            generic: Op::RIDIVI,
-            family: Family::ImmArith,
-            kind: ArithKind::IDiv,
-            reversed: true,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [None, None, None, None, None],
-        },
-        Op::BANDI => OpInfo {
-            generic: Op::BANDI,
-            family: Family::ImmBit,
-            kind: ArithKind::BAnd,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [Some(Op::BANDI_I), None, None, None, None],
-        },
-        Op::BORI => OpInfo {
-            generic: Op::BORI,
-            family: Family::ImmBit,
-            kind: ArithKind::BOr,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [Some(Op::BORI_I), None, None, None, None],
-        },
-        Op::BXORI => OpInfo {
-            generic: Op::BXORI,
-            family: Family::ImmBit,
-            kind: ArithKind::BXor,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [Some(Op::BXORI_I), None, None, None, None],
-        },
-        Op::SHLI => OpInfo {
-            generic: Op::SHLI,
-            family: Family::ImmBit,
-            kind: ArithKind::Shl,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [Some(Op::SHLI_I), None, None, None, None],
-        },
-        Op::SHRI => OpInfo {
-            generic: Op::SHRI,
-            family: Family::ImmBit,
-            kind: ArithKind::Shr,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [Some(Op::SHRI_I), None, None, None, None],
-        },
-        Op::RSHLI => OpInfo {
-            generic: Op::RSHLI,
-            family: Family::ImmBit,
-            kind: ArithKind::Shl,
-            reversed: true,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [None, None, None, None, None],
-        },
-        Op::RSHRI => OpInfo {
-            generic: Op::RSHRI,
-            family: Family::ImmBit,
-            kind: ArithKind::Shr,
-            reversed: true,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [None, None, None, None, None],
-        },
-        Op::ADD_II => OpInfo {
-            generic: Op::ADD,
-            ..op_info(Op::ADD)
-        },
-        Op::SUB_II => OpInfo {
-            generic: Op::SUB,
-            ..op_info(Op::SUB)
-        },
-        Op::MUL_II => OpInfo {
-            generic: Op::MUL,
-            ..op_info(Op::MUL)
-        },
-        Op::MOD_II => OpInfo {
-            generic: Op::MOD,
-            ..op_info(Op::MOD)
-        },
-        Op::IDIV_II => OpInfo {
-            generic: Op::IDIV,
-            ..op_info(Op::IDIV)
-        },
-        Op::DIV_II => OpInfo {
-            generic: Op::DIV,
-            ..op_info(Op::DIV)
-        },
-        Op::ADD_FF => OpInfo {
-            generic: Op::ADD,
-            ..op_info(Op::ADD)
-        },
-        Op::SUB_FF => OpInfo {
-            generic: Op::SUB,
-            ..op_info(Op::SUB)
-        },
-        Op::MUL_FF => OpInfo {
-            generic: Op::MUL,
-            ..op_info(Op::MUL)
-        },
-        Op::MOD_FF => OpInfo {
-            generic: Op::MOD,
-            ..op_info(Op::MOD)
-        },
-        Op::POW_FF => OpInfo {
-            generic: Op::POW,
-            ..op_info(Op::POW)
-        },
-        Op::DIV_FF => OpInfo {
-            generic: Op::DIV,
-            ..op_info(Op::DIV)
-        },
-        Op::IDIV_FF => OpInfo {
-            generic: Op::IDIV,
-            ..op_info(Op::IDIV)
-        },
-        Op::ADD_IF => OpInfo {
-            generic: Op::ADD,
-            ..op_info(Op::ADD)
-        },
-        Op::SUB_IF => OpInfo {
-            generic: Op::SUB,
-            ..op_info(Op::SUB)
-        },
-        Op::MUL_IF => OpInfo {
-            generic: Op::MUL,
-            ..op_info(Op::MUL)
-        },
-        Op::DIV_IF => OpInfo {
-            generic: Op::DIV,
-            ..op_info(Op::DIV)
-        },
-        Op::ADD_FI => OpInfo {
-            generic: Op::ADD,
-            ..op_info(Op::ADD)
-        },
-        Op::SUB_FI => OpInfo {
-            generic: Op::SUB,
-            ..op_info(Op::SUB)
-        },
-        Op::MUL_FI => OpInfo {
-            generic: Op::MUL,
-            ..op_info(Op::MUL)
-        },
-        Op::DIV_FI => OpInfo {
-            generic: Op::DIV,
-            ..op_info(Op::DIV)
-        },
-        Op::BAND_II => OpInfo {
-            generic: Op::BAND,
-            ..op_info(Op::BAND)
-        },
-        Op::BOR_II => OpInfo {
-            generic: Op::BOR,
-            ..op_info(Op::BOR)
-        },
-        Op::BXOR_II => OpInfo {
-            generic: Op::BXOR,
-            ..op_info(Op::BXOR)
-        },
-        Op::SHL_II => OpInfo {
-            generic: Op::SHL,
-            ..op_info(Op::SHL)
-        },
-        Op::SHR_II => OpInfo {
-            generic: Op::SHR,
-            ..op_info(Op::SHR)
-        },
-        Op::ADDI_I => OpInfo {
-            generic: Op::ADDI,
-            ..op_info(Op::ADDI)
-        },
-        Op::SUBI_I => OpInfo {
-            generic: Op::SUBI,
-            ..op_info(Op::SUBI)
-        },
-        Op::MULI_I => OpInfo {
-            generic: Op::MULI,
-            ..op_info(Op::MULI)
-        },
-        Op::MODI_I => OpInfo {
-            generic: Op::MODI,
-            ..op_info(Op::MODI)
-        },
-        Op::IDIVI_I => OpInfo {
-            generic: Op::IDIVI,
-            ..op_info(Op::IDIVI)
-        },
-        Op::RSUBI_I => OpInfo {
-            generic: Op::RSUBI,
-            ..op_info(Op::RSUBI)
-        },
-        Op::ADDI_F => OpInfo {
-            generic: Op::ADDI,
-            ..op_info(Op::ADDI)
-        },
-        Op::SUBI_F => OpInfo {
-            generic: Op::SUBI,
-            ..op_info(Op::SUBI)
-        },
-        Op::MULI_F => OpInfo {
-            generic: Op::MULI,
-            ..op_info(Op::MULI)
-        },
-        Op::MODI_F => OpInfo {
-            generic: Op::MODI,
-            ..op_info(Op::MODI)
-        },
-        Op::IDIVI_F => OpInfo {
-            generic: Op::IDIVI,
-            ..op_info(Op::IDIVI)
-        },
-        Op::RSUBI_F => OpInfo {
-            generic: Op::RSUBI,
-            ..op_info(Op::RSUBI)
-        },
-        Op::POWI_F => OpInfo {
-            generic: Op::POWI,
-            ..op_info(Op::POWI)
-        },
-        Op::DIVI_F => OpInfo {
-            generic: Op::DIVI,
-            ..op_info(Op::DIVI)
-        },
-        Op::RDIVI_F => OpInfo {
-            generic: Op::RDIVI,
-            ..op_info(Op::RDIVI)
-        },
-        Op::ADDI_IF => OpInfo {
-            generic: Op::ADDI,
-            ..op_info(Op::ADDI)
-        },
-        Op::SUBI_IF => OpInfo {
-            generic: Op::SUBI,
-            ..op_info(Op::SUBI)
-        },
-        Op::MULI_IF => OpInfo {
-            generic: Op::MULI,
-            ..op_info(Op::MULI)
-        },
-        Op::DIVI_IF => OpInfo {
-            generic: Op::DIVI,
-            ..op_info(Op::DIVI)
-        },
-        Op::RDIVI_IF => OpInfo {
-            generic: Op::RDIVI,
-            ..op_info(Op::RDIVI)
-        },
-        Op::BANDI_I => OpInfo {
-            generic: Op::BANDI,
-            ..op_info(Op::BANDI)
-        },
-        Op::BORI_I => OpInfo {
-            generic: Op::BORI,
-            ..op_info(Op::BORI)
-        },
-        Op::BXORI_I => OpInfo {
-            generic: Op::BXORI,
-            ..op_info(Op::BXORI)
-        },
-        Op::SHLI_I => OpInfo {
-            generic: Op::SHLI,
-            ..op_info(Op::SHLI)
-        },
-        Op::SHRI_I => OpInfo {
-            generic: Op::SHRI,
-            ..op_info(Op::SHRI)
-        },
-        Op::POW_II => OpInfo {
-            generic: Op::POW,
-            ..op_info(Op::POW)
-        },
-        Op::POWI_IF => OpInfo {
-            generic: Op::POWI,
-            ..op_info(Op::POWI)
-        },
-        Op::RPOWI_IF => OpInfo {
-            generic: Op::RPOWI,
-            ..op_info(Op::RPOWI)
-        },
-        Op::ADD_NN => OpInfo {
-            generic: Op::ADD,
-            ..op_info(Op::ADD)
-        },
-        Op::SUB_NN => OpInfo {
-            generic: Op::SUB,
-            ..op_info(Op::SUB)
-        },
-        Op::MUL_NN => OpInfo {
-            generic: Op::MUL,
-            ..op_info(Op::MUL)
-        },
-        Op::MOD_NN => OpInfo {
-            generic: Op::MOD,
-            ..op_info(Op::MOD)
-        },
-        Op::POW_NN => OpInfo {
-            generic: Op::POW,
-            ..op_info(Op::POW)
-        },
-        Op::DIV_NN => OpInfo {
-            generic: Op::DIV,
-            ..op_info(Op::DIV)
-        },
-        Op::IDIV_NN => OpInfo {
-            generic: Op::IDIV,
-            ..op_info(Op::IDIV)
-        },
-        Op::JLT => OpInfo {
-            generic: Op::JLT,
-            family: Family::CmpReg,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AB_IMM,
-            forms: [Some(Op::JLT_II), None, None, None, None],
-        },
-        Op::JLT_II => OpInfo {
-            generic: Op::JLT,
-            ..op_info(Op::JLT)
-        },
-        Op::JNLT => OpInfo {
-            generic: Op::JNLT,
-            family: Family::CmpReg,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AB_IMM,
-            forms: [Some(Op::JNLT_II), None, None, None, None],
-        },
-        Op::JNLT_II => OpInfo {
-            generic: Op::JNLT,
-            ..op_info(Op::JNLT)
-        },
-        Op::JLE => OpInfo {
-            generic: Op::JLE,
-            family: Family::CmpReg,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AB_IMM,
-            forms: [Some(Op::JLE_II), None, None, None, None],
-        },
-        Op::JLE_II => OpInfo {
-            generic: Op::JLE,
-            ..op_info(Op::JLE)
-        },
-        Op::JNLE => OpInfo {
-            generic: Op::JNLE,
-            family: Family::CmpReg,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AB_IMM,
-            forms: [Some(Op::JNLE_II), None, None, None, None],
-        },
-        Op::JNLE_II => OpInfo {
-            generic: Op::JNLE,
-            ..op_info(Op::JNLE)
-        },
-        Op::JEQ => OpInfo {
-            generic: Op::JEQ,
-            family: Family::CmpReg,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AB_IMM,
-            forms: [Some(Op::JEQ_II), None, None, None, None],
-        },
-        Op::JEQ_II => OpInfo {
-            generic: Op::JEQ,
-            ..op_info(Op::JEQ)
-        },
-        Op::JNEQ => OpInfo {
-            generic: Op::JNEQ,
-            family: Family::CmpReg,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AB_IMM,
-            forms: [Some(Op::JNEQ_II), None, None, None, None],
-        },
-        Op::JNEQ_II => OpInfo {
-            generic: Op::JNEQ,
-            ..op_info(Op::JNEQ)
-        },
-        Op::JLTI => OpInfo {
-            generic: Op::JLTI,
-            family: Family::CmpImm,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AH_IMM,
-            forms: [None, Some(Op::JLTI_F), None, None, None],
-        },
-        Op::JLTI_F => OpInfo {
-            generic: Op::JLTI,
-            ..op_info(Op::JLTI)
-        },
-        Op::JNLTI => OpInfo {
-            generic: Op::JNLTI,
-            family: Family::CmpImm,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AH_IMM,
-            forms: [None, Some(Op::JNLTI_F), None, None, None],
-        },
-        Op::JNLTI_F => OpInfo {
-            generic: Op::JNLTI,
-            ..op_info(Op::JNLTI)
-        },
-        Op::JLEI => OpInfo {
-            generic: Op::JLEI,
-            family: Family::CmpImm,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AH_IMM,
-            forms: [None, Some(Op::JLEI_F), None, None, None],
-        },
-        Op::JLEI_F => OpInfo {
-            generic: Op::JLEI,
-            ..op_info(Op::JLEI)
-        },
-        Op::JNLEI => OpInfo {
-            generic: Op::JNLEI,
-            family: Family::CmpImm,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AH_IMM,
-            forms: [None, Some(Op::JNLEI_F), None, None, None],
-        },
-        Op::JNLEI_F => OpInfo {
-            generic: Op::JNLEI,
-            ..op_info(Op::JNLEI)
-        },
-        Op::JGTI => OpInfo {
-            generic: Op::JGTI,
-            family: Family::CmpImm,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AH_IMM,
-            forms: [None, Some(Op::JGTI_F), None, None, None],
-        },
-        Op::JGTI_F => OpInfo {
-            generic: Op::JGTI,
-            ..op_info(Op::JGTI)
-        },
-        Op::JNGTI => OpInfo {
-            generic: Op::JNGTI,
-            family: Family::CmpImm,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AH_IMM,
-            forms: [None, Some(Op::JNGTI_F), None, None, None],
-        },
-        Op::JNGTI_F => OpInfo {
-            generic: Op::JNGTI,
-            ..op_info(Op::JNGTI)
-        },
-        Op::JGEI => OpInfo {
-            generic: Op::JGEI,
-            family: Family::CmpImm,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AH_IMM,
-            forms: [None, Some(Op::JGEI_F), None, None, None],
-        },
-        Op::JGEI_F => OpInfo {
-            generic: Op::JGEI,
-            ..op_info(Op::JGEI)
-        },
-        Op::JNGEI => OpInfo {
-            generic: Op::JNGEI,
-            family: Family::CmpImm,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_AH_IMM,
-            forms: [None, Some(Op::JNGEI_F), None, None, None],
-        },
-        Op::JNGEI_F => OpInfo {
-            generic: Op::JNGEI,
-            ..op_info(Op::JNGEI)
-        },
-        Op::FORLOOP_I => OpInfo {
-            generic: Op::FORLOOP,
-            family: Family::Loop,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::FORLOOP_F => OpInfo {
-            generic: Op::FORLOOP,
-            family: Family::Loop,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::TFORCALL_NEXT => OpInfo {
-            generic: Op::TFORCALL,
-            family: Family::Loop,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::TFORCALL_IPAIRS => OpInfo {
-            generic: Op::TFORCALL,
-            family: Family::Loop,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::ARITH_MM | Op::ARITH_MM_R => OpInfo {
-            generic: Op::ARITH_MM,
-            family: Family::RegArith,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC,
-            forms: [None; 5],
-        },
-        Op::ARITH_MMI => OpInfo {
-            generic: Op::ARITH_MMI,
-            family: Family::ImmArith,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: ADAPTIVE_ABC_IMM,
-            forms: [None; 5],
-        },
-        Op::GETFIELD_INL => OpInfo {
-            generic: Op::GETFIELD,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::GETFIELD_AUX => OpInfo {
-            generic: Op::GETFIELD,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::GETFIELD_ABSENT => OpInfo {
-            generic: Op::GETFIELD,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::GETFIELD_PROTO => OpInfo {
-            generic: Op::GETFIELD,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::GETTABUP_INL => OpInfo {
-            generic: Op::GETTABUP,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::GETTABUP_AUX => OpInfo {
-            generic: Op::GETTABUP,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::GETTABUP_ABSENT => OpInfo {
-            generic: Op::GETTABUP,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::GETTABUP_PROTO => OpInfo {
-            generic: Op::GETTABUP,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SELF_INL => OpInfo {
-            generic: Op::SELF,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SELF_AUX => OpInfo {
-            generic: Op::SELF,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SELF_ABSENT => OpInfo {
-            generic: Op::SELF,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SELF_PROTO => OpInfo {
-            generic: Op::SELF,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SETFIELD_INL => OpInfo {
-            generic: Op::SETFIELD,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SETFIELD_AUX => OpInfo {
-            generic: Op::SETFIELD,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SETFIELD_TRANS => OpInfo {
-            generic: Op::SETFIELD,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SETFIELD_ABSENT => OpInfo {
-            generic: Op::SETFIELD,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SETTABUP_INL => OpInfo {
-            generic: Op::SETTABUP,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SETTABUP_AUX => OpInfo {
-            generic: Op::SETTABUP,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SETTABUP_TRANS => OpInfo {
-            generic: Op::SETTABUP,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        Op::SETTABUP_ABSENT => OpInfo {
-            generic: Op::SETTABUP,
-            family: Family::Field,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
-        op => OpInfo {
-            generic: op,
-            family: Family::None,
-            kind: ArithKind::None,
-            reversed: false,
-            adaptive_shift: 0,
-            forms: [None; 5],
-        },
+impl Family {
+    /// Where its sites keep their adaptive bits; 0 for none.
+    const fn adaptive_shift(self) -> u8 {
+        match self {
+            Family::RegArith | Family::RegBit => ADAPTIVE_ABC,
+            Family::ImmArith | Family::ImmBit => ADAPTIVE_ABC_IMM,
+            Family::CmpReg => ADAPTIVE_AB_IMM,
+            Family::CmpImm => ADAPTIVE_AH_IMM,
+            Family::None | Family::Field | Family::Loop => 0,
+        }
     }
 }
 
@@ -2260,7 +1392,50 @@ pub static OP_INFO: [OpInfo; 256] = {
     let mut t = [none; 256];
     let mut i = 0;
     while i < Op::COUNT {
-        t[i] = op_info(Op::ALL[i]);
+        t[i].generic = Op::ALL[i];
+        i += 1;
+    }
+
+    // Generics and variants, then the forms' slots, then the forms' entries,
+    // which copy their generic's with every slot filled.
+    let mut i = 0;
+    while i < OP_DECLS.len() {
+        let (op, decl) = OP_DECLS[i];
+        let e = &mut t[op as usize];
+        match decl {
+            OpDecl::Generic(family, kind, reversed) => {
+                e.family = family;
+                e.kind = kind;
+                e.reversed = reversed;
+                e.adaptive_shift = family.adaptive_shift();
+            }
+            OpDecl::Variant(family, of) => {
+                e.generic = of;
+                e.family = family;
+                e.adaptive_shift = family.adaptive_shift();
+            }
+            OpDecl::Form(..) => {}
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < OP_DECLS.len() {
+        if let (op, OpDecl::Form(slot, of)) = OP_DECLS[i] {
+            let e = &mut t[of as usize];
+            assert!(
+                !matches!(e.family, Family::None),
+                "a form of an opcode without a family"
+            );
+            assert!(e.forms[slot].is_none(), "two forms in one slot");
+            e.forms[slot] = Some(op);
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < OP_DECLS.len() {
+        if let (op, OpDecl::Form(_, of)) = OP_DECLS[i] {
+            t[op as usize] = t[of as usize];
+        }
         i += 1;
     }
     t
