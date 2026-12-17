@@ -114,8 +114,9 @@ impl Cc {
     }
 }
 
-/// Why an exit leaves, for counting toward recompilation: only widenable kinds
-/// count.
+/// Why an exit leaves. A hot `widenable` exit recompiles its region,
+/// `Unsupported` gives the entry up after enough takings, and the rest count
+/// toward nothing (`tier::on_exit`).
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum ExitTag {
@@ -309,7 +310,8 @@ bitflags::bitflags! {
         /// kept until its operands' facts are final, never numbered.
         const GENERIC = 64;
         /// A call: it writes every heap but the frame slots its frame state
-        /// (`c`) names as homes, which the collector keeps (section 5.4).
+        /// (`c`) names as homes, which the collector keeps; it clears the
+        /// other slots below the callee's header.
         const HOMES = 512;
     }
 }
@@ -604,6 +606,8 @@ ops! {
 
     // Integers, 32 and 64 bit by the result. Shifts and divisions have the
     // machine's semantics; a division's operands are what its guards return.
+    // `Add` or `Sub` of a pointer gives an address inside an object, which
+    // the collector can't trace: it may not live across a call.
     Add         Both No     (Int Int No)      Int      Rep    No        [] [] [COMMUTES PLAIN];
     Sub         Both No     (Int Int No)      Int      Rep    No        [] [] [PLAIN];
     Mul         Both No     (Int Int No)      Int      Rep    No        [] [] [COMMUTES PLAIN];
@@ -617,6 +621,8 @@ ops! {
     Sar         Both No     (Int Int No)      Int      Rep    No        [] [] [PLAIN];
     SDiv        Both No     (Int Int No)      Int      Rep    No        [] [] [PLAIN];
     UDiv        Both No     (Int Int No)      Int      Rep    No        [] [] [PLAIN];
+    // Explicit so it numbers and hoists; selection drops it after a 32-bit
+    // producer, whose upper half is already clear.
     ZExt32      Both No     (I32 No No)       I64      Rep    No        [] [] [PLAIN];
     SExt32      Both No     (I32 No No)       I64      Rep    No        [] [] [PLAIN];
     Trunc32     Both No     (W64 No No)       I32      Rep    No        [] [] [PLAIN];
@@ -660,7 +666,10 @@ ops! {
     GuardNot    Both Tag    (B1 Fs Opt)       Pass     PassC  No        [] [] [EXITS PLAIN];
     // What a branch proved, in the arm it leads to: operand `c`, known to
     // be in the set in `aux` there (`SET_ARM`: its high bit for the false
-    // arm). No code: a use of the result depends on the branch.
+    // arm). No code: a use of the result depends on the branch, so nothing
+    // that relies on the branch can move above it. Numbered, one per branch
+    // and value. It must not move either, and a pass that clones a branch
+    // must emit it again against the clone.
     Proved      Both SetArm (B1 No Any)       Pass     MeetC  No        [] [] [PLAIN];
     Deopt       Both Tag    (Fs No No)        None     Rep    No        [] [] [EXITS TERMINATOR PLAIN];
     LazyExit    Both No     (Fs No No)        None     Rep    No        [] [] [EXITS PINNED PLAIN];
@@ -681,19 +690,24 @@ ops! {
     // the arguments in registers; `c` the state before it, its homes the
     // registers below the header that outlive it. The first result, or nil.
     Call        H    Site   (Vals Len Fs)     Val      Rep    No        [ALL] [ALL] [CALLS GENERIC HOMES];
-    // The call of fast entry `a` with `b` arguments, and the call through a
-    // level of the header written at address `b`, `a` arguments: the header
-    // at slot `aux`. The first result.
+    // The call of fast entry `a` with `b` arguments, the header at slot
+    // `aux`. The first result.
     CallEntry   L    Slot   (Ptr I64 Fs)      Val      Rep    No        [ALL] [ALL] [CALLS HOMES];
     // The call of a known callee's register entry, the operands its first
     // parameters; `aux` its record (`Sites::calls`).
     CallDirect  L    Site   (Vals Len Fs)     Val      Rep    No        [ALL] [ALL] [CALLS HOMES];
+    // The call through a level of the header written at address `b`, `a`
+    // arguments, the header at slot `aux`: any callee.
     CallLevel   L    Slot   (I64 W64 Fs)      Val      Rep    No        [ALL] [ALL] [CALLS HOMES];
     // Of call `a`: its result count (`aux` 1, `I64`) or the pointer to its
     // results (2, `Ptr`), past which the second and later are.
     Result      Both Nth    (Val No No)       Some     Rep    No        [] [] [PINNED];
 
-    // Unit ops: optimized as wholes, lowered by copy 1.
+    // Unit ops: optimized as wholes, lowered by copy 1, each kept whole for
+    // a fold its pieces would hide: `unbox(box x)` cancels; a floor
+    // division's divisor checks hoist and `//` and `%` share the division;
+    // a shift with a known count is one shift; an exact conversion shares
+    // its truncation with other uses.
     CheckType   H    SetTag (Val Fs No)       Unboxed  AuxSet No        [] [] [EXITS PLAIN];
     IsType      H    Set    (Val No No)       B1       Rep    No        [] [] [PLAIN];
     BoxI64      H    No     (I64 No No)       Val      INT    No        [] [] [ALLOCS PLAIN];
@@ -711,7 +725,8 @@ ops! {
     FMod        H    No     (F64 F64 No)      F64      Rep    No        [] [] [PLAIN];
     // A store's barrier on table `a`: nothing where one stood with no
     // collector step since (`Emitter::barrier` drops it for a value that is
-    // no heap object).
+    // no heap object). `KEPT` is a stopgap: it writes the table's
+    // collector header, which no heap stands for yet.
     Barrier     H    No     (Ptr No No)       None     Rep    No        [GC] [] [KEPT PLAIN];
     // A table from the template whose address is `a`.
     NewTable    H    No     (I64 No No)       Val      TAB    No        [] [] [ALLOCS PLAIN];

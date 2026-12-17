@@ -1,6 +1,6 @@
-//! Guard rails of the redesign (`.claude/docs/jit-redesign.md`, section 13).
-//! The lists here are the closed lists: an op, a machine opcode or a helper
-//! is added by editing its list, and a known violation only ever leaves.
+//! Guard rails. The lists here are the closed lists: an op, a machine opcode
+//! or a helper is added by editing its list, so each addition is a visible,
+//! reviewed edit, and a known violation only ever leaves.
 
 use crate::jit::ir::ops::{Dialect, HELPERS, OPS};
 
@@ -59,7 +59,8 @@ mod aarch64 {
 
     /// The frame's open and close, and the lazy exit's mark, which emits no
     /// instruction; everything else is one instruction, or one of
-    /// selection's and the encoder's agreed cases (section 8.3).
+    /// selection's and the encoder's agreed cases (the region entries, exit
+    /// and site stubs, veneers).
     const PSEUDO: &str = "Entry LazyExit Ret";
     const MOP_LIST: &str = "\
         Entry MovImm MovWide FImm LdrSlot StrSlot Ldr Str LdrIdx StrIdx LdrbIdx MovBase \
@@ -81,8 +82,8 @@ mod aarch64 {
     const PINNED: [&str; 2] = ["BASE", "THREAD"];
     /// Named in the frame pseudo-instructions' arms.
     const FRAME: [&str; 3] = ["SP", "FP", "LR"];
-    /// The registers the encoder names at the base, by arm, each with the
-    /// step that removes it. Nothing is added here.
+    /// Registers the encoder names at the base that it should not, by arm:
+    /// known violations, which only ever leave. Nothing is added here.
     const KNOWN: [(&str, &str); 0] = [];
 
     fn is_register(w: &str) -> bool {

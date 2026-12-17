@@ -252,7 +252,8 @@ pub(crate) enum Remat {
     /// The value of frame slot `r`, which holds it wherever the value is
     /// read (`Op::Home`).
     Slot(u8),
-    /// A pinned register's value: one move from it.
+    /// A pinned register's value: one move from it, so it is never spilled
+    /// or kept in a register across a call.
     Pinned(Pin),
 }
 

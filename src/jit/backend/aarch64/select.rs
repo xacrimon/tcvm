@@ -594,6 +594,8 @@ impl Sel<'_> {
                     }
                 }
             }
+            // One flag-setting instruction gives the result and the overflow
+            // exit, so the pair can't be split into IR ops.
             AddOvf | SubOvf => {
                 self.exit(MOp::BCondExit, Cond::Vs, Val(i.c), i.aux);
                 let (d, x) = (self.fresh(v), self.reg(a));
@@ -713,7 +715,6 @@ impl Sel<'_> {
         }
     }
 
-    /// The machine blocks, forward, from what was selected backward.
     /// A Lua call: its three results pinned, then the count (and for a
     /// level's call the header's address), or a known callee's first
     /// parameters; what lives across it the allocator finds (`site_reps`).

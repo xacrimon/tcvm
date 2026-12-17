@@ -69,10 +69,10 @@ fields! {
     // A boxed integer, from its pointer: a value's pointer is to the
     // object itself, past the collector's header.
     BoxedInt 0,                8 I64 ANY IMMUTABLE false;
-    // A shape's class (null for none), and the class's metamethod bits.
     // A table's shape, read for one guard against a stable shape: past it
     // the word changes only with an invalidation, so no write kills it.
     StableShape layout::T_SHAPE, 8 Ptr ANY IMMUTABLE false;
+    // A shape's class (null for none), and the class's metamethod bits.
     ShapeClass crate::env::Shape::MT_CACHE_OFFSET, 8 Ptr ANY IMMUTABLE false;
     ClassBits crate::env::MtCache::BITS_OFFSET, 4 I32 ANY META false;
     // The table a class's `__index` names (any other value: not compared
@@ -85,6 +85,9 @@ fields! {
     FrameFlags -24,            8 I64 ANY FRAME     false;
     // A Lua closure's upvalues, from the closure (the offset is the
     // runtime's, `compile::upvalues_offset`): a value, or a shared cell.
+    // Immutable: a by-value upvalue never changes in its closure. A
+    // `debug.setupvalue` or `upvaluejoin`, if added, must invalidate the
+    // `Dep::Upval` dependencies.
     Upval    0,                8 Val ANY IMMUTABLE true;
     // The cell never changes, but no call's site could describe a pointer
     // to one: it is loaded again behind a call.

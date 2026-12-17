@@ -524,7 +524,8 @@ impl<'gc> Builder<'_, 'gc> {
                         }
                         return Found::Nil;
                     }
-                    // A function's call is step 5's.
+                    // A function `__index` takes the helper, whose failure
+                    // leaves with `Mm` until metamethod calls compile.
                     let Some(h) = index.get_table() else {
                         return Found::Helper;
                     };

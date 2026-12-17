@@ -41,7 +41,8 @@ const PTR_MASK: u64 = (1 << 48) - 1;
 /// The handler slots loaded at every tail-out.
 pub(crate) const INSN: Gpr = Gpr(20);
 pub(crate) const PC: Gpr = Gpr(21);
-/// Scratch inside one instruction; never allocated.
+/// Scratch inside one instruction; never allocated. Only x16 needs to be:
+/// freeing x17 and d31 means moving the allocator's cycle breaking to it.
 pub(crate) const X16: Gpr = Gpr(16);
 pub(crate) const X17: Gpr = Gpr(17);
 pub(crate) const D31: Fpr = Fpr(31);
@@ -681,7 +682,8 @@ pub(crate) extern "rust-preserve-none" fn ret_shim<'gc>(
     core::arch::naked_asm!("brk #0xf1")
 }
 
-/// `CallEntry`'s target for every native (`NativeClosure::jit_entry`), with
+/// `CallEntry`'s target for every native, at a constant address (a native
+/// has no entry of its own: a word for one broke `FunctionKind`'s niche), with
 /// `BASE` the window, word 0 the function's cell and the count in x20: records
 /// the caller's frame pointer and return address in the thread for walks
 /// (`ret_shim`), runs `jit_native`, and returns as a compiled callee does (the

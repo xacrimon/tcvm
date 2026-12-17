@@ -1,7 +1,7 @@
 //! `Arith` and `Unm` by kinds. An operand's kinds are the number and string
-//! types its fact leaves that its site saw (a string's arithmetic is the
-//! string library's metamethod, which converts it: the helper's); the op's coercion rule says
-//! what code a combination takes: always a float op, always an integer op,
+//! types its fact leaves that its site saw. A string's arithmetic is the
+//! string library's metamethod, done by the helper. The op's coercion rule
+//! says what code a combination takes: always a float op, always an integer op,
 //! or an integer op where both are integers and a float op otherwise. A
 //! site with one leaf is a block-free rule; the rest is a rewrite.
 

@@ -334,7 +334,8 @@ fn exit_out(s: &Selected, out: &Output, k: usize) -> ExitOut {
 }
 
 /// Where Lua callers enter a function region, and where the checks there
-/// go (section 8.3's region-entry exception).
+/// go. Hand-written, as no IR op stands for them; they may use any register
+/// but the parameters', since nothing allocated is live yet.
 struct Entries {
     /// The arguments in the slots, their count in `INSN`.
     fast: Label,

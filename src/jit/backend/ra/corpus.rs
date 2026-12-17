@@ -10,9 +10,9 @@ use crate::jit::backend::reg::{Inst, PReg, ProgPoint, RegClass, VReg};
 use crate::jit::backend::vcode::{CAbi, Clobbers, Flow, MInst, Pin, Row};
 use crate::jit::backend::vcode::{Constraint, List, Remat, Slot, VCode};
 
-/// Format 5: instruction records, the pool and the opcode table they are
+/// Format 6: instruction records, the pool and the opcode table they are
 /// read through, the pinned lists' registers and the allocatable set with
-/// it. Earlier formats are refused.
+/// it, and the calls' sites with what the allocator reported live there. Earlier formats are refused.
 const MAGIC: u32 = 0x5241_0006;
 
 fn slot_bits(s: Slot) -> u32 {

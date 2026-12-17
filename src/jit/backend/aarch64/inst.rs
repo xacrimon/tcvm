@@ -146,8 +146,8 @@ macro_rules! mops {
 
 // name [slots] list clobbers flow remat pseudo
 mops! {
-    // Opens the native frame, the list the function's first parameters
-    // where the region takes any.
+    // Opens the native frame. In a region with a register entry its list
+    // defines the first parameters in x0 up (`Op::Arg`).
     Entry     [START LEN NO]   PARAM_PINS None Fall false true;
     // Constants: one that fits 32 bits zero-extended, and one in the pool.
     MovImm    [D IMM NO]       None None Fall true false;
@@ -235,7 +235,7 @@ mops! {
     // list is their frame state's values.
     BCondExit [IMM START LEN]  AnyLoc None CondExit false false;
     BExit     [IMM START LEN]  AnyLoc None Exit false false;
-    // A lazy exit (section 13, 4b): no instruction; the one after it is the
+    // A lazy exit: no instruction; the one after it is the
     // patch point `Region::invalidate` overwrites with a branch to the exit
     // in the immediate, the list its frame state's values there.
     LazyExit  [IMM START LEN]  AnyLoc None Fall false true;
@@ -245,10 +245,10 @@ mops! {
     // The same through the helper's stub (`abi::cold_address`), which keeps
     // every register but the result's, defined whenever there is one.
     CallCold  [IMM START LEN]  CArgs None Fall false false;
-    // A Lua call of the fast entry in the register, with the count, then
-    // the values that live across it in their stack slots; and the call of
-    // the header whose address is in x21 through a level (`abi::level_call`).
-    // A callee keeps no register for its caller.
+    // A Lua call of the fast entry in the register, with the count; and the
+    // call of the header whose address is in x21 through a level
+    // (`abi::level_call`). A callee keeps no register for its caller; what
+    // lives across the call the allocator reports (`ra::Output::sites`).
     CallEntry [U START LEN]    ENTRY_PINS Allocatable Fall false false;
     // The call of the register entry of the prototype in the immediate
     // (`Selected::direct`), which `jit::set_fast` repoints, with its first

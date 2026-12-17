@@ -143,7 +143,8 @@ pub(crate) struct Emitter {
     pub(crate) sites: super::sites::Sites,
     /// A call or a table-writing helper was emitted since the last
     /// `LazyExit`, or a generic op whose rewrite may emit one: a dependency
-    /// may break there, so the next `LazyExit` is kept (section 13, 4b).
+    /// may break there, so the next `LazyExit` is kept. Elsewhere one would
+    /// cost a stub and a snapshot for nothing.
     lazy_due: bool,
 }
 
@@ -550,7 +551,9 @@ impl Emitter {
     }
 
     /// `emit`, and for an op its rule leaves high-level, its rewrite: the
-    /// lowering that needs blocks. Returns in the continuation block.
+    /// lowering that needs blocks. Returns in the continuation block. A
+    /// rule's output may not hold an op that needs a rewrite, as `emit`
+    /// never makes a block.
     pub(crate) fn lower(&mut self, op: Op, rep: Rep, aux: u16, a: u32, b: u32, c: u32) -> Val {
         if self.bail.is_some() {
             return Val(0);
@@ -1340,8 +1343,7 @@ impl Emitter {
         }
     }
 
-    /// A C call of `h` with `args`, and `imm` where it takes an immediate.
-    /// A call of `h`: its context values and immediate, by its row, ahead
+    /// A C call of `h`: its context values and immediate, by its row, ahead
     /// of `args`.
     pub(crate) fn call(&mut self, h: Helper, imm: u32, args: &[Val]) -> Val {
         let info = h.info();

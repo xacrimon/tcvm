@@ -463,6 +463,8 @@ impl Emitter {
                 let x = self.slot_load(hp, w.loc, &w.ty);
                 self.or_helped(site, recv, x, state)
             }
+            // A volatile class or holder: compared at run time, and where it
+            // changed, the helper; an exit would recompile to the same code.
             Found::Live => {
                 let h = self.walk_value(w);
                 let mut on = self.new_join::<1>();

@@ -1,7 +1,8 @@
 //! Rust routines regions call with `bl` (the C ABI). None grows the stack,
-//! switches threads, runs Lua or raises, except the native shim
-//! (`jit_call_native`) and the coroutine switches, which return to compiled
-//! code only with a plain result and leave the rest to a level.
+//! switches threads, runs Lua or raises, except the natives' (`jit_native`,
+//! `jit_call_native`) and the coroutine switches, which return to compiled
+//! code only with a plain result and leave the rest to a level. Allocating
+//! in one never collects: the collector runs only between `Lua::enter`s.
 
 use crate::dmm::Gc;
 use crate::dmm::lock::RefLock;

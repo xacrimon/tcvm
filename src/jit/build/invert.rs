@@ -1,7 +1,8 @@
 //! The region's control flow as the builder walks it: the bytecode's, with
 //! each loop's cheap first test run once in front of the loop, so that what
 //! moves to the loop's entry edge runs only where its body does; and with
-//! one loop to a header.
+//! one loop to a header. Only this copy changes: `Cfg::loops`, which the
+//! runtime reads, stays the bytecode's.
 
 use super::cfg::{BcBlock, Cfg};
 use crate::instruction::{Family, Instruction, Op as Bc};

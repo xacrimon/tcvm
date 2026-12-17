@@ -1,7 +1,7 @@
 //! Bytecode to the high-level graph. Registers are boxed SSA values in the
 //! emitter's table: a join where predecessors disagree makes a parameter, a
 //! loop header one for each live register its body assigns, pending until
-//! the loop's types are resolved (`ir::phis`). A site whose operands' facts
+//! the loop's types are resolved (`ir::analyse`). A site whose operands' facts
 //! are final specialises as it is emitted; one that hangs on a loop
 //! parameter stays generic, carrying what its feedback speculates.
 
@@ -411,7 +411,7 @@ impl<'gc> Builder<'_, 'gc> {
         self.e.op2(Op::Add, Rep::I64, base, k)
     }
 
-    /// A Lua call (section 4.5): its state names the registers below the
+    /// A Lua call: its state names the registers below the
     /// header that outlive it and whose slots hold them, which the
     /// collector keeps. One a cell may be open on is stored first, for the
     /// closures that read it, and read again after if one may assign it.
@@ -862,6 +862,7 @@ impl<'gc> Builder<'_, 'gc> {
             // The loop's entry state, for what moves in front of it.
             let state = self.state();
             let header = self.e.new_block();
+            // Every heap, until loops' write summaries are computed.
             let lp = self.e.new_loop(header, outer, Heaps::ALL, state);
             self.loops[l].ir = lp;
             self.e.jump(header);

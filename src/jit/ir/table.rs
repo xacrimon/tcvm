@@ -11,7 +11,8 @@ const UNSET: u32 = u32::MAX - 1;
 
 const KINDS: usize = 4;
 
-/// A key: its kind and an index dense within the kind.
+/// A key: its kind and an index dense within the kind. Registers, facts
+/// and heaps share the table, so a walk over its entries tests the kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Key(u32);
 

@@ -26,7 +26,7 @@ pub(crate) enum Form {
     Inherit,
 }
 
-/// What the compile-time `__index` walk found for a key (step 4b).
+/// What the compile-time `__index` walk found for a key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Found {
     /// No walk: a site whose receivers were never strings.
@@ -334,6 +334,7 @@ impl Sites {
         Some(at)
     }
 
+    /// Keep `shape` alive as long as the code that names it.
     pub(crate) fn keep(&mut self, shape: u64) {
         if !self.kept.contains(&shape) {
             self.kept.push(shape);

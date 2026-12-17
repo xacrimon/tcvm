@@ -1,4 +1,4 @@
-//! A call's rewrite (section 4.5). A known Lua callee of fixed arity is
+//! A call's rewrite. A known Lua callee of fixed arity is
 //! called at its register entry, its first parameters in registers. Any
 //! other callee has its arguments in its slots: a native is called through
 //! its adapter (`abi::native_adapter`), a Lua function of fixed arity at its
@@ -6,6 +6,10 @@
 //! level's call of the header (`vm::ops::call::enter`), which takes any
 //! callee. Each gives the first result, the count and the results pointer
 //! (`Op::Result`).
+//!
+//! A call is not a terminator: it returns to the next instruction, and its
+//! paths meet in an ordinary join. Calls sharing a return block would need
+//! the allocator's moves between a call and its results.
 
 use super::emit::{Emitter, Join};
 use super::fields::Field;

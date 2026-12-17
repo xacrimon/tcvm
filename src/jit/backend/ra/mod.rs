@@ -58,6 +58,7 @@ pub(crate) struct Output {
     pub(crate) num_spillslots: usize,
     pub(crate) edits: Vec<(ProgPoint, Edit)>,
     pub(crate) edge_edits: Vec<(Inst, u8, Edit)>,
+    /// Each instruction's operands' locations, from its `VCode::offs`.
     pub(crate) allocs: Vec<Allocation>,
     pub(crate) sites: Vec<(VReg, Allocation)>,
     pub(crate) site_off: Vec<u32>,
