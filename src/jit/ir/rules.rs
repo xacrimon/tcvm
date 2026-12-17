@@ -464,6 +464,7 @@ impl Emitter {
             LuaShl | LuaShr => self.lowered.then(|| self.shift_lower(i)),
             FMod => (self.lowered).then(|| self.call(Helper::FMod, 0, &[a, b])),
             NewTable => (self.lowered).then(|| self.call(Helper::NewTable, 0, &[a])),
+            NewClosure => self.lowered.then(|| self.closure_lower(i)),
             GcCheck => self.lowered.then(|| self.gc_check_lower(i)),
             Truthy => self.truthy(a),
         }

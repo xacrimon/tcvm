@@ -41,7 +41,7 @@ impl<'gc> Builder<'_, 'gc> {
     }
 
     /// The running closure.
-    fn closure(&mut self) -> Val {
+    pub(super) fn closure(&mut self) -> Val {
         let base = self.e.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
         let f = self.load(Field::FrameFn, base, 0);
         self.e.unboxed(f, TypeSet::FUN)

@@ -420,7 +420,14 @@ pub(crate) enum Aux {
     Loop,
     /// Which of a call's results.
     Nth,
+    /// The index + 1 of a new closure's upvalue that is the closure itself,
+    /// and `COMPARED`.
+    Own,
 }
+
+/// The bit of a `NewClosure`'s `aux` that says its prototype still compares
+/// its closures' upvalues.
+pub(crate) const COMPARED: u16 = 1 << 15;
 
 /// The bit of a `Proved`'s `aux` that says it stands in its branch's false
 /// arm.
@@ -708,6 +715,9 @@ ops! {
     Barrier     H    No     (Ptr No No)       None     Rep    No        [GC] [] [KEPT PLAIN];
     // A table from the template whose address is `a`.
     NewTable    H    No     (I64 No No)       Val      TAB    No        [] [] [ALLOCS PLAIN];
+    // A closure: its prototype's address, then its upvalues, values and
+    // cells, but for one that is the closure itself (`aux`).
+    NewClosure  H    Own    (Vals Len No)     Val      FUN    No        [] [] [ALLOCS];
     // Leave, for the interpreter to collect, past the collector's
     // threshold: nothing where one stood with no allocation since.
     GcCheck     H    Tag    (Fs No No)        None     Rep    No        [GC] [] [EXITS PLAIN];
@@ -864,9 +874,13 @@ helpers! {
     UpvalBarrier THREAD 0 (Ptr)         None ANY [] [GC] [];
     // The backward barrier of a table that is not gray.
     Barrier      RT     0 (Ptr)         None ANY [] [GC] [];
-    // New open upvalues join the thread's list.
-    Closure      FRAME  1 ()            Val  ANY [SLOT] [FRAME] [ALLOCS];
-    ClosureOf    FRAME  1 (Ptr)         Val  ANY [SLOT] [] [ALLOCS];
+    // A closure whose upvalues the caller writes before anything else; the
+    // comparison of a finished one with the prototype's others.
+    NewClosure   RT     0 (I64)         Val  FUN [] [] [ALLOCS];
+    NoteClosure  RT     0 (Val)         None ANY [] [] [];
+    // The cell open on a slot: a new one joins the thread's list and flags
+    // the frame. `Close` clears the flag with the frame's last.
+    OpenUpval    FRAME  1 ()            Ptr  ANY [] [FRAME] [ALLOCS];
     Close        FRAME  1 ()            None ANY [SLOT FRAME] [UPVAL FRAME] [];
     // An integer outside 32 bits, boxed.
     BoxInt       RT     0 (I64)         Val  INT [] [] [ALLOCS];

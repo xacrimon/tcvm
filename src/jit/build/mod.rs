@@ -14,18 +14,24 @@ use cfg::{Cfg, RegSet};
 use crate::dmm::Gc;
 use crate::env::function::Prototype;
 use crate::env::value::Value;
-use crate::instruction::{ArithKind, Family, Instruction, Op as Bc};
+use crate::instruction::{ArithKind, Family, Instruction, Op as Bc, UpvalSource};
 use crate::jit::backend::target::abi::REG_ARGS;
 use crate::jit::compile::Bail;
 use crate::jit::feedback as fb;
 use crate::jit::ir::emit::Emitter;
 use crate::jit::ir::fields::Field;
-use crate::jit::ir::ops::{Cc, ExitKind, ExitTag, Heaps, Helper, Op};
+use crate::jit::ir::ops::{COMPARED, Cc, ExitKind, ExitTag, Heaps, Helper, Op};
 use crate::jit::ir::sites::{Known, KnownLua};
 use crate::jit::ir::table::{self, Key};
 use crate::jit::ir::types::{Fact, FactFlags, Rep, TypeSet};
-use crate::jit::ir::{Block, BlockFlags, HOME, Loop, Pool, Val, Want};
+use crate::jit::ir::{Block, BlockFlags, HOME, Loop, Pool, SHARED, Val, Want};
 use crate::jit::ir::{arith, compare};
+
+fn is_call(op: Bc) -> bool {
+    use Bc::*;
+    let op = op.unquickened();
+    matches!(op, CALL | CALL_R0 | CALL_R1 | CALLS | CALLS_R0 | CALLS_R1)
+}
 
 /// The number kind a generic op takes an operand as where its fact does not
 /// say: what the site's form or feedback saw. In the op's `aux`, three bits
@@ -140,6 +146,8 @@ struct Builder<'a, 'gc> {
     holder_slot: Option<crate::env::shape::Field<'gc>>,
     /// The prototypes of known Lua callees (`KnownLua::index`).
     protos: Vec<Gc<'gc, Prototype<'gc>>>,
+    /// The closures the region makes, each with its prototype.
+    made: Vec<(Val, Gc<'gc, Prototype<'gc>>)>,
     /// The instructions compiled as a deopt for want of code.
     missing: Vec<Bc>,
     /// Where the values up to the thread's `top` start, after a call that
@@ -207,14 +215,11 @@ pub(crate) fn build<'gc>(
         shapes: Vec::new(),
         holder_slot: None,
         protos: Vec::new(),
+        made: Vec::new(),
         missing: Vec::new(),
         open_top: None,
     };
-    // A captured register lives in its slot, which the closures holding it
-    // read and write: registers here are values only.
-    if cfg.captured != RegSet::EMPTY {
-        b.e.bail(Bail::Unsupported("captured registers"));
-    } else if !b.find_loops(root, &rpo, &order) {
+    if !b.find_loops(root, &rpo, &order) {
         b.e.bail(Bail::Unsupported("irreducible control flow"));
     }
     b.blocks = (0..nb).map(|_| b.e.new_block()).collect();
@@ -336,7 +341,7 @@ impl<'gc> Builder<'_, 'gc> {
             for (b, _) in (self.loops[l].body.iter().enumerate()).filter(|(_, x)| **x) {
                 for pc in blocks[b].start..blocks[b].end {
                     let i = self.cfg.code[pc as usize];
-                    let ud = cfg::use_def(&self.proto, i, self.cfg.nregs, &self.cfg.captured);
+                    let ud = cfg::use_def(&self.proto, i, self.cfg.nregs);
                     assigned.union(&ud.defs);
                     // Written on their jump's edge only.
                     let a = i.a() as usize;
@@ -346,6 +351,11 @@ impl<'gc> Builder<'_, 'gc> {
                             assigned.insert(a + 3);
                         }
                         Bc::JTSET | Bc::JFSET => assigned.insert(a),
+                        // Closures the callee runs may assign them.
+                        _ if is_call(i.op()) => {
+                            let open = &self.cfg.open_in[pc as usize];
+                            assigned.union(&open.meet(&self.cfg.written));
+                        }
                         _ => {}
                     }
                 }
@@ -361,8 +371,12 @@ impl<'gc> Builder<'_, 'gc> {
         Val(self.e.table.get(Key::reg(r as u32)))
     }
 
+    /// Not past an exit, which closed the block: the table's next change is
+    /// the next block's.
     fn set(&mut self, r: u8, v: Val) {
-        self.e.table.set(Key::reg(r as u32), v.0);
+        if !self.e.cur.is_none() {
+            self.e.table.set(Key::reg(r as u32), v.0);
+        }
     }
 
     fn live(&self, pc: u32) -> RegSet {
@@ -399,8 +413,21 @@ impl<'gc> Builder<'_, 'gc> {
 
     /// A Lua call (section 4.5): its state names the registers below the
     /// header that outlive it and whose slots hold them, which the
-    /// collector keeps.
+    /// collector keeps. One a cell may be open on is stored first, for the
+    /// closures that read it, and read again after if one may assign it.
     fn call(&mut self, i: Instruction) {
+        self.call_op(i);
+        if self.e.cur.is_none() || self.e.bail.is_some() {
+            return;
+        }
+        let open = self.cfg.open_in[self.pc as usize];
+        for r in open.meet(&self.cfg.written).iter() {
+            let v = self.e.emit(Op::SlotLoad, Rep::Val, r as u16, 0, 0, 0);
+            self.set(r as u8, v);
+        }
+    }
+
+    fn call_op(&mut self, i: Instruction) {
         let (a, b, c) = (i.a(), i.b(), i.c());
         let calls = matches!(i.op(), Bc::CALLS | Bc::CALLS_R0 | Bc::CALLS_R1);
         let v = self.reg(if calls { i.e() as u8 } else { a });
@@ -428,11 +455,22 @@ impl<'gc> Builder<'_, 'gc> {
             return self.e.bail(Bail::TooLarge);
         };
         let after = self.cfg.live_in[self.pc as usize + 1];
+        let open = self.cfg.open_in[self.pc as usize];
+        if open.iter().any(|r| r >= a as usize) {
+            crate::jit::bug!("a cell open in the window of the call at {}", self.pc);
+        }
+        self.store_open(0);
         let entries: Vec<(u32, Val)> = (after.iter().filter(|&r| r < a as usize))
             .map(|r| {
                 let v = self.reg(r as u8);
-                let home = self.e.slot_holds(r as u16, v);
-                (r as u32 | if home { HOME } else { 0 }, v)
+                let mark = if open.contains(r) && self.cfg.written.contains(r) {
+                    SHARED
+                } else if open.contains(r) || self.e.slot_holds(r as u16, v) {
+                    HOME
+                } else {
+                    0
+                };
+                (r as u32 | mark, v)
             })
             .collect();
         let fs = (self.e).frame_state(self.pc, ExitKind::Before, Val::NONE, &entries);
@@ -489,23 +527,91 @@ impl<'gc> Builder<'_, 'gc> {
         }
     }
 
-    /// `RETURN` of `b - 1` results from `R[a]` on, or of those up to `top`.
-    fn ret(&mut self, i: Instruction) {
-        let (a, b) = (i.a(), i.b());
-        // What a return would close is the interpreter's to close: a frame
-        // entered mid-way may have it.
+    /// Store the registers from `a` up a cell may be open on.
+    fn store_open(&mut self, a: u8) {
+        let open = self.cfg.open_in[self.pc as usize];
+        for r in open.iter().filter(|&r| r >= a as usize) {
+            let v = self.reg(r as u8);
+            self.e.emit(Op::SlotStore, Rep::None, r as u16, v.0, 0, 0);
+        }
+    }
+
+    /// Close the cells open from `R[a]` up. No compiled `CLOSE` or `RETURN`
+    /// can meet a pending to-be-closed variable: compiled code leaves before
+    /// it makes one, and one pending where a loop region was entered has a
+    /// scope around the loop, which only code outside the region ends.
+    fn close(&mut self, a: u8) {
+        let open = self.cfg.open_in[self.pc as usize];
+        if !open.iter().any(|r| r >= a as usize) {
+            return;
+        }
         let base = self.e.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
-        let field = crate::jit::ir::fields::Field::FrameFlags as u16;
-        let flags = self.e.emit(Op::Load, Rep::I64, field, base.0, u32::MAX, 0);
-        let mask = crate::vm::frame::flag::HAS_OPEN | crate::vm::frame::flag::HAS_TBC;
-        let mask = self.e.k64(Rep::I64, mask);
+        let flags = self.e.load(Field::FrameFlags, base, 0);
+        let mask = self.e.k64(Rep::I64, crate::vm::frame::flag::HAS_OPEN);
         let set = self.e.op2(Op::And, Rep::I64, flags, mask);
         let zero = self.e.k64(Rep::I64, 0);
-        let none = self.e.cmp(Op::Cmp, Cc::Eq, set, zero);
-        let state = self.state();
-        let tag = ExitTag::Unsupported as u16;
-        self.e
-            .emit(Op::Guard, Rep::None, tag, none.0, state.0, u32::MAX);
+        let any = self.e.cmp(Op::Cmp, Cc::Ne, set, zero);
+        let mut on = self.e.new_join::<0>();
+        let arm = self.e.fork_or_leave(any, false, &mut on, []);
+        if self.e.arm(arm) {
+            self.store_open(a);
+            self.e.call(Helper::Close, a as u32, &[]);
+            self.e.leave(&mut on, []);
+        }
+        self.e.join(on);
+    }
+
+    /// `R[a] = closure(prototypes[d])`, its upvalues as `new_closure` takes
+    /// them. A cell opened here reads its slot only once something else runs,
+    /// which stores the register first.
+    fn new_closure(&mut self, pc: u32, i: Instruction) {
+        let a = i.a();
+        let child = self.proto.prototypes[i.d() as usize];
+        let mut own = 0;
+        let mut run = vec![(self.e).k64(Rep::I64, Gc::as_ptr(child) as usize as u64).0];
+        for (k, desc) in child.upvalue_desc.iter().enumerate() {
+            let v = match desc.source {
+                UpvalSource::ParentLocal(r) if desc.by_value && r == a => {
+                    own = k as u16 + 1;
+                    continue;
+                }
+                UpvalSource::ParentLocal(r) if desc.by_value => self.reg(r),
+                UpvalSource::ParentLocal(r) => self.e.call(Helper::OpenUpval, r as u32, &[]),
+                UpvalSource::ParentUpvalue(up) => {
+                    let field = if desc.by_value {
+                        Field::Upval
+                    } else {
+                        Field::UpvalCell
+                    };
+                    let c = self.closure();
+                    self.e.load(field, c, up as u32)
+                }
+            };
+            run.push(v.0);
+        }
+        if child.feedback.compared_all() {
+            own |= COMPARED;
+        }
+        let (at, n) = (self.e.g.extra.len() as u32, run.len() as u32);
+        self.e.g.extra.extend(run);
+        let f = self.e.emit(Op::NewClosure, Rep::Val, own, at, n, 0);
+        self.made.push((f, child));
+        self.set(a, f);
+        let after = self.state_at(pc + 1);
+        let tag = ExitTag::Gc as u16;
+        self.e.emit(Op::GcCheck, Rep::None, tag, after.0, 0, 0);
+    }
+
+    /// `RETURN` of `b - 1` results from `R[a]` on, or of those up to `top`.
+    /// The results are stored behind the close: their slots may be cells'.
+    fn ret(&mut self, i: Instruction) {
+        let (a, b) = (i.a(), i.b());
+        self.close(0);
+        if self.e.cur.is_none() {
+            return;
+        }
+        let base = self.e.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
+        let zero = self.e.k64(Rep::I64, 0);
         let (end, count) = match b {
             0 => match self.open_top.take() {
                 Some(t) => (t, self.e.count_to_top(base, a as u32)),
@@ -605,9 +711,13 @@ impl<'gc> Builder<'_, 'gc> {
     /// The function `callee` is on every path that does not leave: a
     /// constant, or a field load whose every arm the walk answered with that
     /// constant (its record pinned so, `FieldSite::pinned`). The region's
-    /// dependencies keep it: no identity check.
+    /// dependencies keep it: no identity check. Or a closure the region
+    /// made, known by its prototype.
     fn constant_callee(&mut self, callee: Val) -> Option<Known> {
         use crate::jit::ir::sites::{Form, Found};
+        if let Some(&(_, p)) = self.made.iter().find(|m| m.0 == callee) {
+            return Some(Known::Lua(self.known_lua(p, 0)));
+        }
         let i = *self.e.g.inst(callee);
         let word = match i.op {
             Op::KObj => self.pool.words[i.a as usize],
@@ -788,21 +898,17 @@ impl<'gc> Builder<'_, 'gc> {
             // Where a dependency may break, a frame of an invalidated region
             // leaves; the emitter keeps the exit only behind a call or a
             // table-writing helper.
-            if matches!(
-                i.op().unquickened(),
-                Bc::CALL
-                    | Bc::CALL_R0
-                    | Bc::CALL_R1
-                    | Bc::CALLS
-                    | Bc::CALLS_R0
-                    | Bc::CALLS_R1
-                    | Bc::SETFIELD
-                    | Bc::SETTABUP
-                    | Bc::SETTABUP_REF
-                    | Bc::SETTABLE
-                    | Bc::SETLIST
-                    | Bc::LEN
-            ) {
+            if is_call(i.op())
+                || matches!(
+                    i.op().unquickened(),
+                    Bc::SETFIELD
+                        | Bc::SETTABUP
+                        | Bc::SETTABUP_REF
+                        | Bc::SETTABLE
+                        | Bc::SETLIST
+                        | Bc::LEN
+                )
+            {
                 let after = self.state_at(pc + 1);
                 let tag = ExitTag::Lazy as u16;
                 self.e.emit(Op::LazyExit, Rep::None, tag, after.0, 0, 0);
@@ -996,6 +1102,10 @@ impl<'gc> Builder<'_, 'gc> {
         let (fall, jump) = (succs.first().copied(), succs.get(1).copied());
         let op = i.op();
         let info = i.generic_op().info();
+        #[cfg(feature = "tcvm-dev")]
+        if self.ctx.jit().config.dev.unsupported == Some(op.unquickened()) {
+            return self.deopt(ExitTag::Unsupported);
+        }
         match op {
             NOP | FUNC | LOOP => {}
             MOVE => {
@@ -1126,6 +1236,8 @@ impl<'gc> Builder<'_, 'gc> {
                     self.br(c, fall, jump)
                 }
             }
+            CLOSURE => self.new_closure(pc, i),
+            CLOSE => self.close(i.a()),
             RETURN => self.ret(i),
             RETURN0 => {
                 let nil = self.e.k64(Rep::Val, Value::nil().to_raw());

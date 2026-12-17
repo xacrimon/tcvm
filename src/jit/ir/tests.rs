@@ -7,7 +7,7 @@ use super::ops::{Cc, ExitKind, ExitTag, Heaps, Op};
 use super::table::{Key, NONE, Snap, Table};
 use super::types::{Rep, TypeSet};
 use super::verify::verify;
-use super::{Block, BlockFlags, HOME, Inst, Loop, Val};
+use super::{Block, BlockFlags, HOME, Inst, Loop, SHARED, Val};
 use crate::jit::compile::Bail;
 
 /// An emitter with its entry block open, behind a cell so that calls nest.
@@ -781,6 +781,72 @@ fn loops_of_their_own() {
     t.done();
 }
 
+/// The slots a call's state names keep what they hold, but for a shared
+/// one's, which the callee may have assigned through a cell.
+#[test]
+fn shared_slots_are_read_again_behind_a_call() {
+    let t = start(true);
+    let (x, y) = (t.slot(0), t.slot(1));
+    let state = t.states(3, ExitKind::Before, &[(HOME, x), (1 | SHARED, y)]);
+    let (n, w) = {
+        let mut e = t.e();
+        (e.k64(Rep::I64, 0), e.k64(Rep::I64, 8))
+    };
+    t.emit(Op::CallLevel, Rep::Val, 4, n, w, state);
+    assert_eq!(t.slot(0), x);
+    let again = t.slot(1);
+    assert_ne!(again, y);
+    assert!(t.e().slot_holds(1, again) && !t.e().slot_holds(1, y));
+    t.done();
+    // Only a call's state says so: an exit has nothing to make of it.
+    let t = start(true);
+    let state = t.states(3, ExitKind::Before, &[(SHARED, t.slot(0))]);
+    let c = t.k(1);
+    let c = t.cmp(Op::Cmp, Cc::Eq, c, t.op1(Op::Trunc32, Rep::I32, t.slot(1)));
+    t.emit(Op::Guard, Rep::None, 0, c, state, Val::NONE);
+    t.ret();
+    let e = t.e();
+    assert!(verify(&e.g, true).unwrap_err().contains("a call's state"));
+}
+
+/// `NewClosure`: each upvalue stored by what it is, the closure itself where
+/// `aux` says, and compared while the prototype compares.
+#[test]
+fn closures_are_made_and_filled() {
+    let make = |aux: u16| {
+        let t = start(true);
+        let v = t.slot(0);
+        let base = t.emit(Op::Base, Rep::Ptr, 0, Val(0), Val(0), Val(0));
+        let f = {
+            let mut e = t.e();
+            let p = e.k64(Rep::I64, 64);
+            let cell = e.load(super::fields::Field::ThreadStack, base, 0);
+            let at = e.g.extra.len() as u32;
+            e.g.extra.extend([p.0, v.0, cell.0]);
+            e.lower(Op::NewClosure, Rep::Val, aux, at, 3, 0)
+        };
+        assert_eq!(t.set(f), TypeSet::FUN);
+        let stores: Vec<(u16, u32, bool)> = (t.e().g.insts.iter())
+            .filter(|i| i.op == Op::Store)
+            .map(|i| (i.aux, i.c, i.b == f.0))
+            .collect();
+        let helpers = (t.e().g.insts.iter())
+            .filter(|i| i.op == Op::CallHelper)
+            .count();
+        t.done();
+        (stores, helpers)
+    };
+    let (val, cell) = (
+        super::fields::Field::Upval as u16,
+        super::fields::Field::UpvalCell as u16,
+    );
+    let plain = vec![(val, 0, false), (cell, 1, false)];
+    assert_eq!(make(0), (plain.clone(), 1));
+    assert_eq!(make(super::ops::COMPARED), (plain, 2));
+    let own = vec![(val, 0, false), (val, 1, true), (cell, 2, false)];
+    assert_eq!(make(2), (own, 1));
+}
+
 #[test]
 fn table_columns() {
     use super::ops::{FactOf, Mem, OPS};
@@ -807,6 +873,7 @@ fn table_columns() {
             ("CheckType", FactOf::AuxSet),
             ("BoxI64", FactOf::Set(TypeSet::INT)),
             ("NewTable", FactOf::Set(TypeSet::TAB)),
+            ("NewClosure", FactOf::Set(TypeSet::FUN)),
             ("Arith", FactOf::Leaves),
             ("Unm", FactOf::Leaves),
             ("Concat", FactOf::Set(TypeSet::STR)),
@@ -846,6 +913,7 @@ fn table_columns() {
             "CallDirect",
             "CallLevel",
             "Result",
+            "NewClosure",
             "Arith",
             "Unm",
             "Compare",
@@ -867,6 +935,7 @@ fn table_columns() {
             "BNot",
             "Len",
             "Concat",
+            "NewClosure",
             "BoxInt",
             "NewTable",
             "RawLen"

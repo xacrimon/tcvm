@@ -379,6 +379,22 @@ impl Lua {
         }
     }
 
+    /// Compile the opcode named `op` as an exit from now on, as one without
+    /// code: tests of those exits outlive the opcodes that lack it.
+    #[cfg(feature = "tcvm-dev")]
+    pub fn set_jit_unsupported(&mut self, op: &str) {
+        let op = crate::instruction::Op::ALL.iter().find(|o| o.name() == op);
+        let op = *op.expect("an opcode's name");
+        cfg_select! {
+            jit => self
+                .arena
+                .mutate_root(|_, root| root.jit.config.dev.unsupported = Some(op)),
+            _ => {
+                let _ = op;
+            }
+        }
+    }
+
     /// The invocations of a function and the iterations of a loop before
     /// compiling, from now on (`TCVM_JIT_HOT_CALL`, `TCVM_JIT_HOT_LOOP`): 1
     /// compiles at the first count.

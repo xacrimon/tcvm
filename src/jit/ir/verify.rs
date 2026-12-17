@@ -164,7 +164,7 @@ pub(crate) fn verify(g: &Graph, lowered: bool) -> Result<(), String> {
             }
             Op::FrameState => {
                 let (_, entries) = g.entries(Val(v));
-                if !entries.is_sorted_by(|x, y| x[0] & !super::HOME < y[0] & !super::HOME) {
+                if !entries.is_sorted_by(|x, y| x[0] & super::REG < y[0] & super::REG) {
                     return Err(format!("v{v}: entries out of register order"));
                 }
             }
@@ -286,6 +286,7 @@ pub(crate) fn verify(g: &Graph, lowered: bool) -> Result<(), String> {
             | Op::FMod
             | Op::Barrier
             | Op::NewTable
+            | Op::NewClosure
             | Op::GcCheck
             | Op::Arith
             | Op::Unm
@@ -303,6 +304,12 @@ pub(crate) fn verify(g: &Graph, lowered: bool) -> Result<(), String> {
             | Op::ForSkip
             | Op::ForMore
             | Op::ForNext => {}
+        }
+        if info.args.contains(&Arg::Fs) && !i.op.has(Flags::HOMES) {
+            let (_, entries) = g.entries(g.frame_state(i));
+            if entries.iter().any(|x| x[0] & super::SHARED != 0) {
+                return Err(format!("v{v}: leaves to a call's state"));
+            }
         }
         let mut bad = None;
         if i.op != Op::Param {

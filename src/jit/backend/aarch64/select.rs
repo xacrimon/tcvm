@@ -18,7 +18,7 @@ use crate::jit::ir::fields::Field;
 use crate::jit::ir::ops::{Cc, ExitKind, ExitTag, Heaps, Helper, Op};
 use crate::jit::ir::sites::{Known, Sites};
 use crate::jit::ir::types::Rep;
-use crate::jit::ir::{BLAME, Block, BlockFlags, Graph, HOME, Pool, Val};
+use crate::jit::ir::{BLAME, Block, BlockFlags, Graph, HOME, Pool, REG, SHARED, Val};
 use crate::jit::region::SRep;
 
 const NONE: u32 = u32::MAX;
@@ -784,8 +784,8 @@ impl Sel<'_> {
         let (pc, entries) = self.g.entries(Val(i.c));
         let at = self.out.homes.len() as u32;
         for &[r, _] in entries {
-            if r & HOME != 0 {
-                self.out.homes.push((r & !HOME) as u8);
+            if r & (HOME | SHARED) != 0 {
+                self.out.homes.push((r & REG) as u8);
             }
         }
         self.out.calls.push(Call {

@@ -8,7 +8,7 @@ use super::analyse::Analysis;
 use super::emit::Emitter;
 use super::ops::{Arg, BLAME_TESTED, Cc, Dialect, ExitKind, ExitTag, Flags, Op};
 use super::types::{Fact, Rep, TypeSet};
-use super::{Block, BlockFlags, Graph, HOME, Inst, Loop, Val, Want};
+use super::{Block, BlockFlags, Graph, Inst, Loop, REG, Val, Want};
 use super::{arith, compare};
 use crate::jit::bug;
 
@@ -144,9 +144,7 @@ impl Copy {
             }
             let (pc, entries) = g.entries(c.state);
             // The site's operand by its register; an upvalue's table has none.
-            let reg = (entries.iter())
-                .find(|x| x[1] == c.v.0)
-                .map(|x| x[0] & !HOME);
+            let reg = (entries.iter()).find(|x| x[1] == c.v.0).map(|x| x[0] & REG);
             let reg = reg.unwrap_or(BLAME_TESTED as u32);
             let state = e.moved_state(entry, pc, &[(reg, x)]);
             match c.want {
@@ -306,6 +304,20 @@ impl Copy {
                             None => self.branch(g, a, e, b, c, t, f),
                         }
                         break;
+                    }
+                    // Each upvalue as the builder gave it: a value boxed, or
+                    // a cell.
+                    Op::NewClosure => {
+                        self.scratch.clear();
+                        for &x in g.run(i.a, i.b) {
+                            let v = self.map[x as usize];
+                            let v = Copy::convert(e, v, g.rep(Val(x)), TypeSet::ANY, Val::NONE);
+                            self.scratch.push(v);
+                        }
+                        let at = e.g.extra.len() as u32;
+                        e.g.extra.extend(self.scratch.iter().map(|v| v.0));
+                        let n = self.scratch.len() as u32;
+                        e.lower(Op::NewClosure, Rep::Val, i.aux, at, n, 0)
                     }
                     Op::CallHelper => {
                         self.scratch.clear();

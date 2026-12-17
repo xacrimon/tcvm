@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use super::ops::{Arg, Aux, Cc, ExitTag, Op};
 use super::types::{Rep, TypeSet};
-use super::{BlockFlags, Graph, HOME, Val};
+use super::{BlockFlags, Graph, HOME, REG, SHARED, Val};
 
 const KINDS: [&str; 13] = [
     "none", "add", "sub", "mul", "mod", "pow", "div", "idiv", "band", "bor", "bxor", "shl", "shr",
@@ -79,6 +79,14 @@ impl Graph {
             Aux::Site => _ = write!(o, ".s{}", i.aux),
             Aux::Loop => o.push_str(if i.aux == 0 { ".int" } else { ".float" }),
             Aux::Nth => _ = write!(o, ".{}", i.aux),
+            Aux::Own => {
+                if i.aux & !super::ops::COMPARED != 0 {
+                    _ = write!(o, ".own{}", (i.aux & !super::ops::COMPARED) - 1);
+                }
+                if i.aux & super::ops::COMPARED != 0 {
+                    o.push_str(".compared");
+                }
+            }
             Aux::SetArm => {
                 o.push('.');
                 TypeSet::from_bits_retain(i.aux & TypeSet::ANY.bits()).print(o);
@@ -215,6 +223,7 @@ impl Graph {
             | Op::FMod
             | Op::Barrier
             | Op::NewTable
+            | Op::NewClosure
             | Op::GcCheck
             | Op::Arith
             | Op::Unm
@@ -251,8 +260,12 @@ impl Graph {
                             let (pc, entries) = self.entries(v);
                             let _ = write!(o, " pc{pc}");
                             for &[r, x] in entries {
-                                let home = if r & HOME != 0 { "*" } else { "" };
-                                let _ = write!(o, " r{}={home}v{x}", r & !HOME);
+                                let home = match r & (HOME | SHARED) {
+                                    0 => "",
+                                    HOME => "*",
+                                    _ => "~",
+                                };
+                                let _ = write!(o, " r{}={home}v{x}", r & REG);
                             }
                         }
                         _ => _ = write!(o, " v{w}"),

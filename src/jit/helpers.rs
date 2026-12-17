@@ -6,7 +6,7 @@
 use crate::dmm::Gc;
 use crate::dmm::lock::RefLock;
 use crate::env::MetamethodBits;
-use crate::env::function::{NativeClosure, UpvalueCell};
+use crate::env::function::{Function, LuaFn, NativeClosure, Prototype, Upvalue, UpvalueCell};
 use crate::env::string::{LuaString, MAX_LEN};
 use crate::env::table::{Step, Table, TableState};
 use crate::env::thread::ThreadState;
@@ -18,7 +18,11 @@ use crate::lua::{Context, State};
 use crate::vm::frame::{self, NativeHdr, land_results};
 use crate::vm::native::{NativeOut, caught, continued, invoke, ok, set_wait, tag};
 use crate::vm::num::{self, ArithOp, SlowNum};
-use crate::vm::ops::control::{close_upvalues, new_closure, vararg_get, vararg_table};
+#[cfg(feature = "tcvm-dev")]
+use crate::vm::ops::control::has_tbc_from;
+use crate::vm::ops::control::{
+    close_upvalues, has_open_from, open_upvalue, vararg_get, vararg_table,
+};
 use crate::vm::ops::meta::{
     IndexChain, NewIndexChain, binop_metamethod, walk_index_chain, walk_newindex_chain,
 };
@@ -46,8 +50,9 @@ pub(crate) fn address(h: Helper) -> usize {
         Helper::Concat => jit_concat as _,
         Helper::UpvalBarrier => jit_upval_barrier as _,
         Helper::Barrier => jit_barrier as _,
-        Helper::Closure => jit_closure as _,
-        Helper::ClosureOf => jit_closure_of as _,
+        Helper::NewClosure => jit_new_closure as _,
+        Helper::NoteClosure => jit_note_closure as _,
+        Helper::OpenUpval => jit_open_upval as _,
         Helper::Close => jit_close as _,
         Helper::BoxInt => jit_box_i64 as _,
         Helper::NewTable => jit_newtable as _,
@@ -272,59 +277,44 @@ pub(crate) extern "C" fn jit_upval_barrier(
     }
 }
 
-/// `CLOSURE` into `R[dst]` (`imm`: `proto | dst << 32`), reading the frame's
-/// slots.
-pub(crate) extern "C" fn jit_closure(
-    rt: *const State<'static>,
-    thread: *mut ThreadState<'static>,
-    base: *mut Value<'static>,
-    imm: u64,
-) -> u64 {
+/// A closure of the prototype at `proto`, its upvalues unwritten: the caller
+/// writes every one before anything can read them or collect.
+pub(crate) extern "C" fn jit_new_closure(rt: *const State<'static>, proto: u64) -> u64 {
     let ctx = unsafe { Context::from_state(rt) };
-    let ts = unsafe { &mut *thread };
-    let closure = unsafe { frame::closure(base) };
-    let f = new_closure(
-        ctx,
-        ts,
-        base,
-        closure,
-        imm as u32 as usize,
-        (imm >> 32) as u8,
-        true,
-    );
-    Value::function(f).to_raw()
-}
-
-/// `CLOSURE` in an inlined frame (`imm`: `proto | dst << 32 | at << 40`, `at`
-/// its base's region slot) of `closure`'s prototype: no header to mark.
-pub(crate) extern "C" fn jit_closure_of(
-    rt: *const State<'static>,
-    thread: *mut ThreadState<'static>,
-    base: *mut Value<'static>,
-    imm: u64,
-    closure: u64,
-) -> u64 {
-    let ctx = unsafe { Context::from_state(rt) };
-    let ts = unsafe { &mut *thread };
-    let closure = unsafe {
-        crate::env::function::LuaFn::from_ptr(
-            closure as *const crate::env::function::FunctionKind<'static>,
-        )
+    let f = unsafe {
+        let proto = Gc::from_ptr(proto as *const Prototype<'static>);
+        Function::new_lua_unwritten(ctx.mutation(), proto)
     };
-    let at = unsafe { base.add((imm >> 40) as u8 as usize) };
-    let f = new_closure(
-        ctx,
-        ts,
-        at,
-        closure,
-        imm as u32 as usize,
-        (imm >> 32) as u8,
-        false,
-    );
     Value::function(f).to_raw()
 }
 
-/// Close the frame's open upvalues from `R[a]` up.
+/// Compare the new closure `f` with its prototype's others.
+pub(crate) extern "C" fn jit_note_closure(rt: *const State<'static>, f: u64) {
+    let ctx = unsafe { Context::from_state(rt) };
+    // SAFETY: a closure `jit_new_closure` made, its upvalues written since.
+    let f = unsafe {
+        let f = Value::from_raw(f).get_function().unwrap_unchecked();
+        LuaFn::from_function_unchecked(f)
+    };
+    f.proto.feedback.note_closure(ctx.mutation(), f);
+}
+
+/// The cell open on `R[r]`, opened if there is none.
+pub(crate) extern "C" fn jit_open_upval(
+    rt: *const State<'static>,
+    thread: *mut ThreadState<'static>,
+    base: *mut Value<'static>,
+    r: u64,
+) -> *const () {
+    let ctx = unsafe { Context::from_state(rt) };
+    let ts = unsafe { &mut *thread };
+    let cell = open_upvalue(ctx, ts, base, r as u8);
+    // SAFETY: a cell is one pointer, as a closure's upvalue slot holds it.
+    unsafe { std::mem::transmute::<Upvalue<'static>, *const ()>(cell) }
+}
+
+/// Close the frame's open upvalues from `R[a]` up, and clear its flag once it
+/// has none, so that a later scope's end costs the flag's test.
 pub(crate) extern "C" fn jit_close(
     rt: *const State<'static>,
     thread: *mut ThreadState<'static>,
@@ -333,8 +323,17 @@ pub(crate) extern "C" fn jit_close(
 ) {
     let ctx = unsafe { Context::from_state(rt) };
     let ts = unsafe { &mut *thread };
-    let level = ts.slot_index(base) + a as usize;
+    let bottom = ts.slot_index(base);
+    let level = bottom + a as usize;
+    #[cfg(feature = "tcvm-dev")]
+    assert!(
+        !has_tbc_from(ts, level),
+        "a compiled close met a to-be-closed variable"
+    );
     close_upvalues(ctx.mutation(), ts, level);
+    if !has_open_from(ts, bottom) {
+        unsafe { frame::clear_flags(base, frame::flag::HAS_OPEN) };
+    }
 }
 
 /// A `TFORCALL_NEXT` step (`imm`: `a | count << 8`) as `op_tforcall_next`

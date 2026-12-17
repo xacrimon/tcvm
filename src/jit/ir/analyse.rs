@@ -437,6 +437,7 @@ impl Analysis {
                 | Op::FMod
                 | Op::Barrier
                 | Op::NewTable
+                | Op::NewClosure
                 | Op::GcCheck
                 | Op::Truthy => {}
             }
@@ -604,6 +605,7 @@ impl Analysis {
                         | Op::FMod
                         | Op::Barrier
                         | Op::NewTable
+                        | Op::NewClosure
                         | Op::GcCheck
                         | Op::Compare
                         | Op::Truthy

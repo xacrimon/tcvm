@@ -5,7 +5,7 @@
 
 use super::emit::Emitter;
 use super::fields::Field;
-use super::ops::{Cc, Helper, Op};
+use super::ops::{COMPARED, Cc, Helper, Op};
 use super::types::{Rep, TypeSet};
 use super::{Inst, Val};
 use crate::jit::bug;
@@ -97,6 +97,31 @@ impl Emitter {
         } else {
             out
         }
+    }
+
+    /// `NewClosure`: allocated, its upvalues stored, and compared with its
+    /// prototype's others while they agree. The object is new and nothing
+    /// collects before the last store: no barrier.
+    pub(super) fn closure_lower(&mut self, i: &Inst) -> Val {
+        let run: Vec<Val> = self.g.run(i.a, i.b).iter().map(|&x| Val(x)).collect();
+        let f = self.call(Helper::NewClosure, 0, &[run[0]]);
+        let p = self.op1(Op::UnboxPtr, Rep::Ptr, f);
+        let own = (i.aux & !COMPARED) as usize;
+        let mut ups = run[1..].to_vec();
+        if own != 0 {
+            ups.insert(own - 1, f);
+        }
+        for (k, v) in ups.into_iter().enumerate() {
+            let field = match self.g.rep(v) {
+                Rep::Ptr => Field::UpvalCell,
+                _ => Field::Upval,
+            };
+            self.emit(Op::Store, Rep::None, field as u16, p.0, v.0, k as u32);
+        }
+        if i.aux & COMPARED != 0 {
+            self.call(Helper::NoteClosure, 0, &[f]);
+        }
+        f
     }
 
     /// The collector's check: its counter below its threshold, or leave.

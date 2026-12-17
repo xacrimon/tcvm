@@ -89,6 +89,13 @@ impl Inst {
 /// already.
 pub(crate) const HOME: u32 = 1 << 31;
 
+/// A call state's entry's: the collector keeps the slot, whose content is
+/// unknown once the call returns (a closure may have assigned it).
+pub(crate) const SHARED: u32 = 1 << 30;
+
+/// The register of a frame-state entry's word, with its `BLAME`.
+pub(crate) const REG: u32 = !(HOME | SHARED);
+
 /// A frame-state entry's: no register to restore, but an operand of the
 /// site a moved check stands for, by its register there (`Graph::moved`).
 pub(crate) const BLAME: u32 = 1 << 16;
@@ -450,6 +457,7 @@ impl Graph {
             ops::Aux::No | ops::Aux::SetTag | ops::Aux::Tag | ops::Aux::Slot | ops::Aux::Kind => {
                 true
             }
+            ops::Aux::Own => (i.aux & !ops::COMPARED) as u32 <= i.b,
             // Its table checks it, where the rewrite reads the record.
             ops::Aux::Site => true,
         };

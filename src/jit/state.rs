@@ -52,6 +52,8 @@ pub(crate) struct Dev {
     pub(crate) deopt_all: bool,
     /// Inline known small callees; `TCVM_JIT_INLINE=0` turns it off.
     pub(crate) inline: bool,
+    /// An opcode compiled as if it had no code (`Lua::set_jit_unsupported`).
+    pub(crate) unsupported: Option<crate::instruction::Op>,
     /// Record each compile's allocation in this directory (`ra::corpus`).
     pub(crate) ra_capture: Option<String>,
 }
@@ -145,6 +147,7 @@ impl Dev {
             time: flag("TCVM_JIT_TIME"),
             only: var("TCVM_JIT_ONLY"),
             deopt_all: flag("TCVM_JIT_DEOPT_ALL"),
+            unsupported: None,
             inline: var("TCVM_JIT_INLINE").is_none_or(|v| v != "0" && v != "off"),
             ra_capture: var("TCVM_JIT_RA_CAPTURE"),
         }

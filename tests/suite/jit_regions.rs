@@ -58,11 +58,16 @@ fn compiles_at_first_count(src: &str, inline: bool) -> String {
 /// `compiles_at_first_count` at these hot counts (`Lua::set_jit_hot`).
 fn compiles_hot(src: &str, inline: bool, call: u16, r#loop: u16) -> String {
     let mut lua = Lua::new();
-    lua.set_jit_hot(call, r#loop);
     lua.set_jit_inline(inline);
+    compiles_hot_on(&mut lua, src, call, r#loop)
+}
+
+/// `compiles_hot` on `lua`, new and configured.
+fn compiles_hot_on(lua: &mut Lua, src: &str, call: u16, r#loop: u16) -> String {
+    lua.set_jit_hot(call, r#loop);
     lua.set_stats(true);
     lua.load_all();
-    let ex = start_on(&mut lua, src);
+    let ex = start_on(lua, src);
     lua.finish(&ex)
         .unwrap_or_else(|e| panic!("{src:?} failed: {e:?}"));
     let got = lua.enter(|ctx| {
@@ -201,7 +206,7 @@ fn boxes_outside_loops_are_collected() {
 
 /// An exit at an instruction the compiler has no code for recompiles
 /// nothing: one taken `EXIT_HOT << MAX_RETRIES` (640) times gives its entry
-/// up. The instruction is a `CLOSURE`, which has no code until step 4d.
+/// up. The instruction is a `CLOSURE`, told to have no code.
 #[test]
 fn a_hot_unsupported_exit_gives_up_without_compiling() {
     let src = "local s = 0
@@ -211,7 +216,9 @@ fn a_hot_unsupported_exit_gives_up_without_compiling() {
         end
         return tostring(s)";
     assert_eq!(result(src, true), "7000");
-    let stats = compiles_hot(src, false, 2, 2);
+    let mut lua = Lua::new();
+    lua.set_jit_unsupported("CLOSURE");
+    let stats = compiles_hot_on(&mut lua, src, 2, 2);
     if JIT {
         assert_eq!(count(&stats, "jit exit Unsupported"), 640, "{stats}");
         assert_eq!(count(&stats, "jit blacklisted"), 1, "{stats}");
@@ -2206,7 +2213,7 @@ fn known_callees() {
 /// frame's header word 1, which the call zeroes and the walk keeps.
 #[test]
 fn closures_in_fast_called_frames() {
-    agrees(
+    captures_compiled(
         r##"
         local function mk(i, v)
             local x = i
@@ -3839,7 +3846,7 @@ fn assert_and_error_exit() {
 /// reloaded from `last_id`'s slot, which held the same value before.
 #[test]
 fn captured_slots_change_across_calls() {
-    agrees(
+    captures_compiled(
         "local List = {}
         List.__index = List
         function List.new() return setmetatable({n = 0}, List) end
@@ -4481,7 +4488,7 @@ fn joined_table_pointers_across_calls() {
 /// value, after a closure's capture had the new one stored.
 #[test]
 fn loaded_values_outlive_their_slots() {
-    agrees(
+    captures_compiled(
         r##"
         local tbl = {}
         for i = 1, 400 do tbl[i] = i end
@@ -7098,4 +7105,615 @@ fn result_on_small_stacks(src: &str) -> String {
         let v: Value = ctx.fetch(&ex).take_result(ctx).expect("one result");
         String::from_utf8_lossy(v.get_string().expect("a string result").as_bytes()).into_owned()
     })
+}
+
+/// `src` agrees, its closures' creators compiled: no compile is refused and
+/// no `CLOSURE` or `CLOSE` is left to the interpreter.
+fn captures_compiled(src: &str) {
+    let stats = compiles_hot(src, false, 2, 2);
+    for key in [
+        "jit failed unsupported",
+        "jit unsupported CLOSURE",
+        "jit unsupported CLOSE",
+    ] {
+        assert_eq!(count(&stats, key), 0, "{src}\n{stats}");
+    }
+}
+
+/// `src`, whose chunk is a function's body, gives `want` compiled at the
+/// second count, and with a collection at every chance.
+fn compiles_to(src: &str, want: &str) {
+    assert_eq!(result(src, false), want, "{src}");
+    captures_compiled(src);
+    let mut lua = Lua::new();
+    lua.set_gc_stress(7);
+    compiles_hot_on(&mut lua, src, 2, 2);
+}
+
+/// A variable a closure assigns, read and written by its function between the
+/// calls, in a function's region and in a loop's entered while the cell is open;
+/// and one the closure only reads, which is stored and not read again.
+#[test]
+fn a_closure_and_its_frame_share_a_variable() {
+    compiles_to(
+        r##"
+          local function f(n)
+            local c, k = 0, 1
+            local function inc() c = c + k end
+            local s = 0
+            for i = 1, n do
+              inc()
+              s = s + c
+              c = c + 2
+              k = i % 3
+              inc()
+            end
+            return c, s, k
+          end
+          local function straight(a)
+            local x = a
+            local function set(v) x = v end
+            local function get() return x end
+            set(a + 1)
+            local b = x
+            x = x * 2
+            local c = get()
+            set(c + 1)
+            return b, c, x, get()
+          end
+          local out = {}
+          for i = 1, 40 do
+            local a, b, c = f(i)
+            local d, e, g, h = straight(i)
+            out[i % 5 + 1] = table.concat({a, b, c, d, e, g, h}, ",")
+          end
+          local a, b, c = f(3000)
+          return table.concat(out, " ") .. " " .. a .. " " .. b .. " " .. c"##,
+        "160,3186,1,41,82,83,83 145,2580,0,37,74,75,75 148,2725,1,38,76,77,77 153,2874,2,39,78,79,79 157,3029,0,40,80,81,81 12001 17999000 0",
+    );
+}
+
+/// Assigned in a loop that calls nothing, then read through the closure after
+/// the loop, and after an exit in the middle of it.
+#[test]
+fn a_captured_variable_in_a_loop_without_calls() {
+    compiles_to(
+        r##"
+          local function f(n, t)
+            local x, y = 0, 0
+            local get = function() return x, y end
+            for i = 1, n do
+              x = x + i
+              y = t[i] + x
+            end
+            return get
+          end
+          local ints, mixed = {}, {}
+          for i = 1, 300 do ints[i] = i; mixed[i] = i end
+          mixed[150] = 0.5
+          local out = {}
+          for i = 1, 30 do
+            local a, b = f(300, i % 7 == 0 and mixed or ints)()
+            out[#out + 1] = a + b
+          end
+          return table.concat(out, " ")"##,
+        "90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600 90600",
+    );
+}
+
+/// The variable's last use in its function is before the return, while a
+/// closure that outlives the frame still reads it, across calls that collect.
+#[test]
+fn a_dead_register_under_a_living_cell() {
+    compiles_to(
+        r##"
+          local function junk(n) local t = {} for i = 1, n do t[i] = {i} end return #t end
+          local function mk(i)
+            local v = {i}
+            v = {v[1] + 1}
+            local get = function() return v[1] end
+            local a = junk(20)
+            local b = junk(20)
+            return get, a + b
+          end
+          local s, fs = 0, {}
+          for i = 1, 400 do
+            local g, n = mk(i)
+            fs[i] = g
+            s = s + n + g()
+          end
+          for i = 1, 400 do s = s + fs[i]() end
+          return tostring(s)"##,
+        "177200",
+    );
+}
+
+/// Every kind of loop, the closures kept; one opened on a rare path only, and
+/// scopes left by `break` and by a `goto`, in function regions: in a loop's they
+/// leave it.
+#[test]
+fn a_new_cell_each_iteration() {
+    compiles_to(
+        r##"
+          local function num(n, fs)
+            for i = 1, n do
+              local x = i
+              fs[#fs + 1] = function() x = x + 1 return x end
+              x = x * 2
+            end
+          end
+          local function whl(n, fs)
+            local i = 0
+            while i < n do
+              i = i + 1
+              local x = i
+              x = x + 1
+              fs[#fs + 1] = function() x = x + 10 return x end
+            end
+          end
+          local function rep(n, fs)
+            local i = 0
+            repeat
+              i = i + 1
+              local x = i
+              fs[#fs + 1] = function() x = x + 100 return x end
+              x = x + 1
+            until x > n
+          end
+          local function rare(n, fs)
+            local s = 0
+            for i = 1, n do
+              local x = i
+              if i % 10 == 0 then fs[#fs + 1] = function() x = x + 1000 return x end end
+              x = x + s % 3
+              s = s + x
+            end
+            return s
+          end
+          local function out_of(n, fs)
+            local s = 0
+            for i = 1, n do
+              local x = i
+              local f = function() x = x + 1 return x end
+              if i % 3 == 0 then goto continue end
+              s = s + f()
+              fs[#fs + 1] = f
+              if i == n - 2 then break end
+              x = x + 5
+              ::continue::
+            end
+            return s
+          end
+          local s = 0
+          for r = 1, 12 do
+            local fs = {}
+            num(6, fs) whl(6, fs) rep(6, fs)
+            s = s + rare(25, fs) + out_of(11, fs)
+            for k = 1, 2 do for i = 1, #fs do s = s + i * fs[i]() end end
+            for i = 2, #fs do assert(fs[i] ~= fs[i - 1]) end
+          end
+          return tostring(s)"##,
+        "1866888",
+    );
+}
+
+/// Opened on one arm of an `if`, the other arm's own `if` assigning the
+/// variable: where the arms meet it has a value on both, though the inner join
+/// does not use it.
+#[test]
+fn a_cell_open_on_one_arm() {
+    compiles_to(
+        r##"
+          local h
+          local n = 0
+          local function g() n = n + 1 end
+          local function t(a, b)
+            local x = 0
+            if a then h = function() x = x + 1 return x end
+            else if b then x = 1 end g() end
+            g()
+          end
+          local s = 0
+          for i = 1, 200 do
+            t(i % 2 == 0, i % 3 == 0)
+            if h then s = s + h() + h() end
+          end
+          return s .. " " .. n"##,
+        "993 300",
+    );
+}
+
+/// `y` is the variable's value from before it was assigned: not to be read
+/// again from the slot the close stored the new one in.
+#[test]
+fn a_copy_outlives_the_variable() {
+    compiles_to(
+        r##"
+          local function f(n, t)
+            local s, keep = 0, nil
+            for i = 1, n do
+              local x = t[i]
+              local y = x
+              if i % 16 == 0 then keep = function() return x end end
+              x = i + 1000
+              do local z = i; if i % 32 == 0 then keep = function() z = z + 1 return z + x end end end
+              s = s + y
+            end
+            return s, keep
+          end
+          local t = {}
+          for i = 1, 200 do t[i] = i end
+          local s = 0
+          for r = 1, 30 do local a, k = f(200, t); s = s + a + k() end
+          return tostring(s)"##,
+        "644550",
+    );
+}
+
+/// Results that are captured variables, of a fixed and an open count, from
+/// vararg functions too: the cells close before the results are stored.
+#[test]
+fn results_beside_open_cells() {
+    compiles_to(
+        r##"
+          local keep = {}
+          local function two(a) return a, a + 1 end
+          local function f(a)
+            local x, y = a, a * 2
+            keep[1] = function() x = x + 1 y = y + 1 return x * 1000 + y end
+            x = x + 3
+            return y, x
+          end
+          local function g(a)
+            local x = a
+            keep[2] = function() x = x + 1 return x end
+            x = x + 1
+            return x, two(x)
+          end
+          local function v(...)
+            local x, y = ...
+            x = (x or 0) + 1
+            keep[3] = function() x = x + 1 return x end
+            local n = select("#", ...)
+            return x, y, n
+          end
+          local s = 0
+          for i = 1, 100 do
+            local a, b = f(i)
+            local c, d, e = g(i)
+            local p, q, r = v(i, b, c)
+            s = s + a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * p + 7 * q + 8 * r
+            for k = 1, 3 do s = s + keep[k]() + keep[k]() end
+          end
+          return tostring(s)"##,
+        "11195550",
+    );
+}
+
+/// An error through the compiled frame, and a yield across it: the closure
+/// reads the variable as it last was.
+#[test]
+fn a_cell_closed_by_an_error_and_a_yield() {
+    compiles_to(
+        r##"
+          local get
+          local function thrower(i) if i % 3 == 0 then error("e" .. i, 0) end return i end
+          local function f(i)
+            local x = i
+            get = function() return x end
+            x = x + 1
+            local r = thrower(i)
+            x = x + r
+            return x
+          end
+          local out = {}
+          for i = 1, 60 do
+            local ok, e = pcall(f, i)
+            out[i] = tostring(ok) .. tostring(e) .. get()
+          end
+          local function gen(n)
+            local x = 0
+            local function bump(d) x = x + d end
+            for i = 1, n do
+              bump(i)
+              local d = coroutine.yield(x, bump)
+              x = x + d
+            end
+            return -x, bump
+          end
+          local co = coroutine.wrap(gen)
+          local s, bump = co(80)
+          for i = 1, 79 do bump(2) local v; v, bump = co(1) s = s + v end
+          local last = co(5)
+          return table.concat(out, " ", 50) .. " " .. s .. " " .. last"##,
+        "true101101 falsee5152 true105105 true107107 falsee5455 true111111 true113113 falsee5758 true117117 true119119 falsee6061 98040 -3482",
+    );
+}
+
+/// An argument error raised by a plain native right after the variable was
+/// assigned: the handler's closure reads the new value.
+#[test]
+fn a_natives_error_sees_the_variable() {
+    compiles_to(
+        r##"
+          local seen = 0
+          local function f(i, arg)
+            local x = i
+            local function peek() return x end
+            return xpcall(function()
+              local y = 0
+              local function inner() return y end
+              local function handler() seen = seen + inner() end
+              y = i * 2
+              x = x + 1
+              local ok = xpcall(function() y = y + 1; string.rep(arg, arg) end, handler)
+              y = y + (ok and 1 or 2)
+              x = x + y
+              return y + peek()
+            end, print)
+          end
+          local direct = function(i)
+            local x = i
+            local get = function() return x end
+            getter = get
+            x = x + 7
+            string.rep({}, 1)
+            x = 0
+          end
+          local s = 0
+          for i = 1, 60 do
+            local _, v = f(i, i % 4 == 0 and {} or 2)
+            s = s + v
+            assert(not pcall(direct, i))
+            s = s + getter()
+          end
+          return s .. " " .. seen"##,
+        "11730 975",
+    );
+}
+
+/// A local function that captures itself by value and, assigned again later,
+/// by reference; each closure a new one.
+#[test]
+fn recursive_local_functions() {
+    compiles_to(
+        r##"
+          local function run(n)
+            local function fact(k) if k < 2 then return 1 end return k * fact(k - 1) end
+            local function down(k) if k == 0 then return 0 end return 1 + down(k - 1) end
+            local old = down
+            local a = down(n)
+            if n % 2 == 0 then down = function(k) return 100 end end
+            return fact(n), a, old(n), fact
+          end
+          local s, last = 0, nil
+          for i = 1, 100 do
+            local a, b, c, f = run(i % 9 + 1)
+            s = s + a + b + 10 * c
+            assert(f ~= last)
+            last = f
+          end
+          return tostring(s)"##,
+        "4548942",
+    );
+}
+
+/// Closures made by compiled code are compared with their prototype's others:
+/// the one that gives an upvalue another value breaks what rested on them.
+#[test]
+fn closures_that_stop_agreeing() {
+    compiles_to(
+        r##"
+          local function mk(k) return function(x) return x + k end end
+          local function use(f, n) local s = 0 for i = 1, n do s = s + f(i) end return s end
+          local s = 0
+          for i = 1, 300 do
+            local f = mk(5)
+            if i == 290 then f = mk(6) end
+            if i == 295 then f = mk(0.5) end
+            s = s + use(f, 10)
+          end
+          return tostring(s)"##,
+        "31465.0",
+    );
+}
+
+/// Its callee is known by the prototype: no exit finds another function.
+/// Behind a join with another function it is what the site saw.
+#[test]
+fn a_closure_called_where_it_is_made() {
+    compiles_to(
+        r##"
+          local function f(n)
+            local s = 0
+            for i = 1, n do
+              local x = i
+              local add = function(d) x = x + d return x end
+              s = s + add(1) + add(2)
+            end
+            return s
+          end
+          local function other(d) return -d end
+          local function g(n)
+            local s = 0
+            for i = 1, n do
+              local h = other
+              if i % 2 == 0 then h = function(d) return i + d end end
+              s = s + h(3)
+            end
+            return s
+          end
+          local s = 0
+          for i = 1, 40 do s = s + f(50) + g(50) end
+          return tostring(s)"##,
+        "136000",
+    );
+}
+
+/// Parameters that arrive in registers and are captured.
+#[test]
+fn captured_parameters() {
+    compiles_to(
+        r##"
+          local function f(a, b, c)
+            local function swap() a, b = b, a end
+            local function sum() return a * 100 + b * 10 + c end
+            swap()
+            c = c + a
+            local x = sum()
+            swap()
+            return x + sum(), a, b
+          end
+          local s = 0
+          for i = 1, 300 do
+            local x, a, b = f(i, i + 1, i + 2)
+            s = s + x + a * 3 + b
+          end
+          return tostring(s)"##,
+        "10329300",
+    );
+}
+
+/// A to-be-closed variable beside a captured one: a loop region inside its
+/// scope and one around it.
+#[test]
+fn to_be_closed_beside_captured() {
+    compiles_to(
+        r##"
+          local log = 0
+          local mt = {__close = function(o) log = log * 3 % 1000003 + o.get() end}
+          local function inside(n)
+            local x = 0
+            local c <close> = setmetatable({get = function() return x end}, mt)
+            for i = 1, n do
+              local y = i
+              local f = function() y = y + 1 x = x + y end
+              f()
+            end
+            x = x + 1
+            return x
+          end
+          local function around(n)
+            local s = 0
+            for i = 1, n do
+              local x = i
+              do
+                local c <close> = setmetatable({get = function() return x end}, mt)
+                x = x + 1
+              end
+              local z = x
+              local f = function() z = z + 1 return z end
+              s = s + f() + z
+            end
+            return s
+          end
+          local s = 0
+          for i = 1, 30 do s = s + inside(20) + around(20) end
+          return s .. " " .. log"##,
+        "21930 934450",
+    );
+}
+
+/// A compiled `__close` handler that yields under `coroutine.close`, where the
+/// thread cannot.
+#[test]
+fn a_yield_in_a_compiled_close_handler() {
+    compiles_to(
+        r##"
+          local function handler(o) o.n = o.n + 1; coroutine.yield(1) end
+          local mt = {__close = handler}
+          for i = 1, 40 do
+            local co = coroutine.wrap(function() local o <close> = setmetatable({n = 0}, mt) end)
+            co()
+          end
+          local out = {}
+          for i = 1, 3 do
+            local co = coroutine.create(function() local o <close> = setmetatable({n = 0}, mt); coroutine.yield() end)
+            coroutine.resume(co)
+            out[i] = table.concat({tostring(select(1, coroutine.close(co)))}, " ")
+          end
+          local co = coroutine.create(function() local o <close> = setmetatable({n = 0}, mt); coroutine.yield() end)
+          coroutine.resume(co)
+          local ok, e = coroutine.close(co)
+          return table.concat(out, " ") .. " " .. tostring(ok) .. " " .. tostring(e)"##,
+        "false false false false attempt to yield across a C-call boundary",
+    );
+}
+
+/// A host steps a second executor, whose closure assigns the variable, while
+/// the first waits for a collection a plain native's return asked for: no
+/// known callee makes the reload behind a call needless.
+#[test]
+fn another_executor_assigns_a_captured_variable() {
+    let mut lua = Lua::new();
+    lua.set_jit_hot(2, 2);
+    lua.load_all();
+    let setup = start_on(
+        &mut lua,
+        "function run(n)
+          local x, bad = 0, 0
+          function bump() x = x + 1 end
+          local rep, len = string.rep, 100000
+          for i = 1, n do
+            local before = x
+            local s = rep('ab', len + i)
+            if x ~= before then bad = bad + 1 end
+          end
+          return bad .. ' ' .. x
+        end
+        for i = 1, 5 do run(20) end",
+    );
+    lua.finish(&setup).expect("setup");
+    let first = start_on(&mut lua, "return run(2000)");
+    let mut bumps = 0;
+    loop {
+        let done = lua.enter(|ctx| match ctx.fetch(&first).step(ctx).expect("step") {
+            StepResult::Done => true,
+            StepResult::Pending => false,
+            StepResult::Yielded(_) => panic!("yielded"),
+        });
+        if done {
+            break;
+        }
+        // One bump before `run` starts its loop assigns the last call's.
+        let second = start_on(&mut lua, "bump()");
+        lua.finish(&second).expect("bump");
+        bumps += 1;
+    }
+    assert!(bumps > 10, "{bumps} steps");
+    assert_eq!(lua.jit_internal_errors(), 0);
+    let got = lua.enter(|ctx| {
+        let v: Value = ctx.fetch(&first).take_result(ctx).expect("one result");
+        String::from_utf8_lossy(v.get_string().expect("a string").as_bytes()).into_owned()
+    });
+    assert_eq!(got, format!("{bumps} {bumps}"));
+}
+
+/// Arithmetic on what is known to be a table leaves, and its result's
+/// register is not written past the exit, where it would be the next block's.
+#[test]
+fn an_exit_writes_no_register() {
+    compiles_to(
+        r##"
+          local V = {}
+          V.__sub = function(a, b) return {x = a.x - b.x} end
+          local function new(x) return setmetatable({x = x}, V) end
+          local function f(P, b, n)
+            local s, d = 0, {x = 1}
+            for i = 1, n do
+              if i % 3 ~= 0 then
+                local p = P[i]
+                if p.v.x + b.v.x > 10 then d = p.v - b.v end
+              end
+              s = s + d.x
+            end
+            return s
+          end
+          local P = {}
+          for i = 1, 60 do P[i] = {v = new(i + 3)} end
+          local s = 0
+          for r = 1, 20 do s = s + f(P, {v = new(3)}, 60) end
+          return tostring(s)"##,
+        "36100",
+    );
 }

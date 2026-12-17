@@ -551,8 +551,9 @@ pub(crate) fn cold_address(h: crate::jit::ir::ops::Helper) -> usize {
         | H::Len
         | H::Concat
         | H::UpvalBarrier
-        | H::Closure
-        | H::ClosureOf
+        | H::NewClosure
+        | H::NoteClosure
+        | H::OpenUpval
         | H::Close
         | H::NewTable
         | H::SetList

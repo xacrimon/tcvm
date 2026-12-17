@@ -35,7 +35,8 @@ fn aux_key(i: &Inst) -> u16 {
         | Aux::Array
         | Aux::Site
         | Aux::Loop
-        | Aux::Nth => i.aux,
+        | Aux::Nth
+        | Aux::Own => i.aux,
     }
 }
 
@@ -581,6 +582,7 @@ impl Emitter {
             Op::CheckType
             | Op::IsType
             | Op::NewTable
+            | Op::NewClosure
             | Op::GcCheck
             | Op::DivFloor
             | Op::ModFloor
@@ -724,7 +726,7 @@ impl Emitter {
             let mut homes = [0u64; 4];
             for &[r, _] in entries {
                 if r & super::HOME != 0 {
-                    let r = (r & !super::HOME) as usize;
+                    let r = (r & super::REG) as usize;
                     homes[r / 64] |= 1 << (r % 64);
                 }
             }
@@ -862,6 +864,7 @@ impl Emitter {
             | Op::FMod
             | Op::Barrier
             | Op::NewTable
+            | Op::NewClosure
             | Op::GcCheck
             | Op::Arith
             | Op::Unm
@@ -1434,7 +1437,7 @@ impl Emitter {
         self.g.extra.push(pc);
         let mut last = None;
         for &(r, v) in entries {
-            let reg = r & !super::HOME;
+            let reg = r & super::REG;
             if last.is_some_and(|l| l >= reg) || self.g.rep(v) == Rep::None {
                 bug!("frame state entry r{reg} out of order or without a value");
             }

@@ -4,7 +4,7 @@
 use crate::dmm::Mutation;
 use crate::env::MetamethodBits;
 use crate::env::error::Error;
-use crate::env::function::{Function, LuaFn, UpvalueCell, UpvalueSlot};
+use crate::env::function::{Function, LuaFn, Upvalue, UpvalueCell, UpvalueSlot};
 use crate::env::table::{Step, Table};
 use crate::env::thread::{TbcEntry, ThreadState};
 use crate::env::value::Value;
@@ -28,7 +28,7 @@ pub(crate) fn has_tbc_from(ts: &ThreadState<'_>, level: usize) -> bool {
 
 /// Whether any open upvalue points at stack index `level` or above.
 #[inline(always)]
-fn has_open_from(ts: &ThreadState<'_>, level: usize) -> bool {
+pub(crate) fn has_open_from(ts: &ThreadState<'_>, level: usize) -> bool {
     ts.open_upvalues
         .last()
         .is_some_and(|uv| uv.slot().addr() >= ts.stack.as_ptr().wrapping_add(level).addr())
@@ -107,10 +107,33 @@ pub(crate) fn vararg_table<'gc>(ctx: Context<'gc>, base: *mut Value<'gc>, np: us
     table
 }
 
+/// The cell open on `R[r]` of the frame at `base`: the thread's, or a new one,
+/// for which the frame is flagged `HAS_OPEN`.
+#[inline(always)]
+pub(crate) fn open_upvalue<'gc>(
+    ctx: Context<'gc>,
+    ts: &mut ThreadState<'gc>,
+    base: *mut Value<'gc>,
+    r: u8,
+) -> Upvalue<'gc> {
+    let slot = unsafe { base.add(r as usize) };
+    // Sorted by slot, so this frame's are at the end.
+    let open = &ts.open_upvalues;
+    let below = open.iter().rposition(|uv| uv.slot() <= slot);
+    match below {
+        Some(i) if open[i].slot() == slot => open[i],
+        _ => {
+            let uv = UpvalueCell::new_open(ctx.mutation(), ts.handle(), slot);
+            let at = below.map_or(0, |i| i + 1);
+            ts.open_upvalues.insert(at, uv);
+            unsafe { frame::set_flags(base, flag::HAS_OPEN) };
+            uv
+        }
+    }
+}
+
 /// `CLOSURE` of prototype `idx` of `closure`, running at `base`, for `R[dst]`:
-/// by-value upvalues from the frame's slots, shared ones through cells,
-/// opened here when the slot has none (`HAS_OPEN` set if `mark`: an inlined
-/// frame has no header).
+/// by-value upvalues from the frame's slots, shared ones through cells.
 #[inline(always)]
 pub(crate) fn new_closure<'gc>(
     ctx: Context<'gc>,
@@ -119,13 +142,11 @@ pub(crate) fn new_closure<'gc>(
     closure: LuaFn<'gc>,
     idx: usize,
     dst: u8,
-    mark: bool,
 ) -> Function<'gc> {
     let proto = closure.proto.prototypes[idx];
     // SAFETY: every upvalue is written below; allocation does not collect.
     let func = unsafe { Function::new_lua_unwritten(ctx.mutation(), proto) };
     let f = unsafe { LuaFn::from_function_unchecked(func) };
-    let mut captured = false;
     for (i, desc) in proto.upvalue_desc.iter().enumerate() {
         let slot = match desc.source {
             // A local function's capture of itself, which needs no barrier.
@@ -135,29 +156,12 @@ pub(crate) fn new_closure<'gc>(
             UpvalSource::ParentLocal(idx) if desc.by_value => UpvalueSlot {
                 value: unsafe { *base.add(idx as usize) },
             },
-            UpvalSource::ParentLocal(idx) => {
-                let slot = unsafe { base.add(idx as usize) };
-                // Sorted by slot, so this frame's are at the end.
-                let open = &ts.open_upvalues;
-                let below = open.iter().rposition(|uv| uv.slot() <= slot);
-                let cell = match below {
-                    Some(i) if open[i].slot() == slot => open[i],
-                    _ => {
-                        let uv = UpvalueCell::new_open(ctx.mutation(), ts.handle(), slot);
-                        let at = below.map_or(0, |i| i + 1);
-                        ts.open_upvalues.insert(at, uv);
-                        captured = true;
-                        uv
-                    }
-                };
-                UpvalueSlot { cell }
-            }
+            UpvalSource::ParentLocal(r) => UpvalueSlot {
+                cell: open_upvalue(ctx, ts, base, r),
+            },
             UpvalSource::ParentUpvalue(idx) => unsafe { *closure.upvalue_ptr().add(idx as usize) },
         };
         unsafe { f.upvalue_ptr().add(i).write(slot) };
-    }
-    if captured && mark {
-        unsafe { frame::set_flags(base, flag::HAS_OPEN) };
     }
     proto.feedback.note_closure(ctx.mutation(), f);
     func
@@ -782,7 +786,7 @@ handler! {
     /// `R[a] = closure(proto[d])`
     op fn op_closure {
         let (dst, proto_idx) = insn.ad();
-        let func = new_closure(rt, thread!(), base, closure, proto_idx as usize, dst, true);
+        let func = new_closure(rt, thread!(), base, closure, proto_idx as usize, dst);
         reg![dst] = Value::function(func);
         gc_check!();
         next!()

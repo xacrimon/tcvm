@@ -38,6 +38,20 @@ impl RegSet {
         }
     }
 
+    pub(crate) fn meet(&self, o: &RegSet) -> RegSet {
+        RegSet(std::array::from_fn(|i| self.0[i] & o.0[i]))
+    }
+
+    /// Without the registers from `r` up.
+    pub(crate) fn truncate(&mut self, r: usize) {
+        for (i, w) in self.0.iter_mut().enumerate() {
+            *w &= match r.saturating_sub(64 * i) {
+                n @ 0..64 => (1 << n) - 1,
+                _ => u64::MAX,
+            };
+        }
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         (0..4).flat_map(move |w| {
             let mut bits = self.0[w];
@@ -66,9 +80,94 @@ pub(crate) struct UseDef {
 pub(crate) fn captured(proto: &Prototype<'_>) -> RegSet {
     let mut s = RegSet::EMPTY;
     for child in proto.prototypes.iter() {
-        for d in child.upvalue_desc.iter() {
+        s.union(&by_ref(child));
+    }
+    s
+}
+
+/// The parent's registers `child` captures by reference.
+fn by_ref(child: &Prototype<'_>) -> RegSet {
+    let mut s = RegSet::EMPTY;
+    for d in child.upvalue_desc.iter() {
+        if let UpvalSource::ParentLocal(r) = d.source
+            && !d.by_value
+        {
+            s.insert(r as usize);
+        }
+    }
+    s
+}
+
+/// The registers a cell may be open on before each instruction: from a
+/// `CLOSURE` whose child captures one by reference to the `CLOSE` of it.
+fn open_in(proto: &Prototype<'_>, code: &[Instruction], blocks: &[BcBlock]) -> Vec<RegSet> {
+    let mut open = vec![RegSet::EMPTY; code.len()];
+    let mut work = if captured(proto) == RegSet::EMPTY {
+        vec![]
+    } else {
+        vec![0u32]
+    };
+    let mut seen = vec![false; blocks.len()];
+    while let Some(b) = work.pop() {
+        let block = &blocks[b as usize];
+        seen[b as usize] = true;
+        let mut cur = open[block.start as usize];
+        for pc in block.start as usize..block.end as usize {
+            open[pc] = cur;
+            let i = code[pc];
+            match i.op() {
+                Op::CLOSURE => cur.union(&by_ref(&proto.prototypes[i.d() as usize])),
+                Op::CLOSE => cur.truncate(i.a() as usize),
+                _ => {}
+            }
+        }
+        for &s in &block.succs {
+            let at = &mut open[blocks[s as usize].start as usize];
+            let had = *at;
+            at.union(&cur);
+            if *at != had || !seen[s as usize] {
+                work.push(s);
+            }
+        }
+    }
+    open
+}
+
+/// The upvalues of `proto` it or a closure made in it assigns. Sound while
+/// `SETUPVAL` is a cell's only writer but the frame it is open on (no
+/// `debug.setupvalue`, `upvaluejoin` or `setlocal`).
+fn assigns(proto: &Prototype<'_>) -> RegSet {
+    let mut s = RegSet::EMPTY;
+    for i in proto.code.iter().filter(|i| i.op() == Op::SETUPVAL) {
+        s.insert(i.b() as usize);
+    }
+    for child in proto.prototypes.iter() {
+        let inner = assigns(child);
+        for (k, d) in child.upvalue_desc.iter().enumerate() {
+            if let UpvalSource::ParentUpvalue(up) = d.source
+                && !d.by_value
+                && inner.contains(k)
+            {
+                s.insert(up as usize);
+            }
+        }
+    }
+    s
+}
+
+/// The registers of `proto` closures assign.
+fn written(proto: &Prototype<'_>) -> RegSet {
+    let mut s = RegSet::EMPTY;
+    for child in proto.prototypes.iter() {
+        let captures = by_ref(child);
+        if captures == RegSet::EMPTY {
+            continue;
+        }
+        let inner = assigns(child);
+        for (k, d) in child.upvalue_desc.iter().enumerate() {
             if let UpvalSource::ParentLocal(r) = d.source
                 && !d.by_value
+                && inner.contains(k)
             {
                 s.insert(r as usize);
             }
@@ -77,12 +176,7 @@ pub(crate) fn captured(proto: &Prototype<'_>) -> RegSet {
     s
 }
 
-pub(crate) fn use_def(
-    proto: &Prototype<'_>,
-    i: Instruction,
-    nregs: usize,
-    captured: &RegSet,
-) -> UseDef {
+pub(crate) fn use_def(proto: &Prototype<'_>, i: Instruction, nregs: usize) -> UseDef {
     let mut ud = UseDef::default();
     let (a, b, c) = (i.a() as usize, i.b() as usize, i.c() as usize);
     let mut u = |r: usize| {
@@ -141,11 +235,6 @@ pub(crate) fn use_def(
             u(b);
             u(c);
             def(a);
-        }
-        CLOSE => {
-            for r in captured.iter().filter(|&r| r >= a) {
-                u(r);
-            }
         }
         CALL | CALL_R0 | CALL_R1 | CALLS | CALLS_R0 | CALLS_R1 => {
             if matches!(op, CALLS | CALLS_R0 | CALLS_R1) {
@@ -226,7 +315,11 @@ pub(crate) fn use_def(
         CLOSURE => {
             let child = &proto.prototypes[i.d() as usize];
             for desc in child.upvalue_desc.iter() {
-                if let UpvalSource::ParentLocal(r) = desc.source {
+                // Its own register is never read: a local function that
+                // captures itself gets the new closure.
+                if let UpvalSource::ParentLocal(r) = desc.source
+                    && r as usize != a
+                {
                     u(r as usize);
                 }
             }
@@ -248,7 +341,7 @@ pub(crate) fn use_def(
                 def(proto.num_params as usize);
             }
         }
-        JMP | JMP_BACK | NOP | STOP | RETURN0 | FUNC | LOOP | JIT_ENTRY | JIT_LOOP => {}
+        JMP | JMP_BACK | NOP | STOP | CLOSE | RETURN0 | FUNC | LOOP | JIT_ENTRY | JIT_LOOP => {}
         GETTABUP | GETTABUP_INL | GETTABUP_AUX | GETTABUP_ABSENT | GETTABUP_PROTO
         | GETTABUP_REF => def(a),
         SETTABUP | SETTABUP_INL | SETTABUP_AUX | SETTABUP_TRANS | SETTABUP_ABSENT
@@ -342,7 +435,10 @@ pub(crate) struct Cfg {
     pub(crate) block_of: Vec<u32>,
     /// Registers live into each instruction.
     pub(crate) live_in: Vec<RegSet>,
-    pub(crate) captured: RegSet,
+    /// Registers a cell may be open on before each instruction, live there.
+    pub(crate) open_in: Vec<RegSet>,
+    /// Registers closures assign, so that a call may change them.
+    pub(crate) written: RegSet,
     /// `TAILCALL`s of the function itself, jumps to its start (pc 1, past
     /// `FUNC`) for a function region.
     pub(crate) self_tails: Vec<u32>,
@@ -398,7 +494,6 @@ impl Cfg {
         };
         let n = code.len();
         let nregs = proto.max_stack_size as usize;
-        let captured = captured(proto);
         // Leaders.
         let mut leader = vec![false; n + 1];
         leader[0] = true;
@@ -457,12 +552,11 @@ impl Cfg {
             blocks[b].succs = succs;
         }
 
-        // Liveness over the whole function.
+        // Liveness over the whole function. An open register is used
+        // everywhere: it must have a value at every join on the way.
+        let open_in = open_in(proto, &code, &blocks);
         let nb = blocks.len();
-        let uds: Vec<UseDef> = code
-            .iter()
-            .map(|&i| use_def(proto, i, nregs, &captured))
-            .collect();
+        let uds: Vec<UseDef> = code.iter().map(|&i| use_def(proto, i, nregs)).collect();
         let mut live_in_b = vec![RegSet::EMPTY; nb];
         let mut changed = true;
         while changed {
@@ -476,6 +570,7 @@ impl Cfg {
                     let ud = &uds[pc as usize];
                     cur.minus(&ud.defs);
                     cur.union(&ud.uses);
+                    cur.union(&open_in[pc as usize]);
                 }
                 if cur != live_in_b[b] {
                     live_in_b[b] = cur;
@@ -493,6 +588,7 @@ impl Cfg {
                 let ud = &uds[pc as usize];
                 cur.minus(&ud.defs);
                 cur.union(&ud.uses);
+                cur.union(&open_in[pc as usize]);
                 live_in[pc as usize] = cur;
             }
         }
@@ -649,7 +745,8 @@ impl Cfg {
             blocks,
             block_of,
             live_in,
-            captured,
+            open_in,
+            written: written(proto),
             self_tails,
             loops,
             loop_of,
@@ -694,4 +791,116 @@ pub(crate) fn rpo_of(
         order[b as usize] = i;
     }
     (post, order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lua::Lua;
+
+    /// The first function made in `src`, analysed.
+    fn analyse(src: &str, check: impl Fn(&Prototype<'_>, &Cfg)) {
+        let mut lua = Lua::new();
+        lua.enter(|ctx| {
+            let chunk = ctx.load(src, Some("=c")).expect("loads");
+            let proto = chunk.as_lua().expect("a Lua function").proto.prototypes[0];
+            let cfg = Cfg::build(&proto, proto.code.iter().collect(), 0, Vec::new());
+            check(&proto, &cfg.expect("reducible"));
+        });
+    }
+
+    fn at(cfg: &Cfg, op: Op, nth: usize) -> usize {
+        let mut pcs = (0..cfg.code.len()).filter(|&pc| cfg.code[pc].op() == op);
+        pcs.nth(nth).unwrap_or_else(|| panic!("{op:?} {nth}"))
+    }
+
+    #[test]
+    fn registers_truncate() {
+        let mut all = RegSet([u64::MAX; 4]);
+        all.truncate(70);
+        assert_eq!(all, RegSet([u64::MAX, 63, 0, 0]));
+        all.truncate(64);
+        assert_eq!(all, RegSet([u64::MAX, 0, 0, 0]));
+        all.truncate(0);
+        assert_eq!(all, RegSet::EMPTY);
+    }
+
+    /// A register is open from the closure to the close of its scope.
+    #[test]
+    fn open_from_closure_to_close() {
+        let src = "local function f(g, n)
+              local a = 1
+              for i = 1, n do
+                local x = i
+                g(function() x = x + a end)
+                x = 2
+              end
+              a = 3
+              g(a)
+            end";
+        analyse(src, |_, cfg| {
+            let open = |pc: usize| cfg.open_in[pc].iter().collect::<Vec<_>>();
+            let made = at(cfg, Op::CLOSURE, 0);
+            let close = at(cfg, Op::CLOSE, 0);
+            // `a` (2) and `x`, above the loop's registers.
+            assert_eq!(open(close).len(), 2);
+            assert_eq!(open(close)[0], 2);
+            assert_eq!(open(close + 1), [2]);
+            // Around the loop `a` may be open before the closure is made.
+            assert_eq!(open(made), [2]);
+            assert_eq!(open(2), []);
+            let written: Vec<usize> = cfg.written.iter().collect();
+            assert_eq!(written, [open(close)[1]]);
+        });
+    }
+
+    /// An assignment by a closure of the closure counts.
+    #[test]
+    fn written_by_an_inner_closure() {
+        let src = "local function f()
+              local a, b = 1, 1
+              a, b = 2, 2
+              return function()
+                return function() a = 3 end, function() return b end
+              end
+            end";
+        analyse(src, |proto, cfg| {
+            assert_eq!(captured(proto).iter().collect::<Vec<_>>(), [0, 1]);
+            assert_eq!(cfg.written.iter().collect::<Vec<_>>(), [0]);
+        });
+    }
+
+    /// A register open on one path into a join is live on the other, up to
+    /// where it is written, so that the joins there keep its value.
+    #[test]
+    fn open_registers_are_live_on_every_path() {
+        let src = "local function t(a, b, g)
+              local x = 0
+              if a then g(function() x = x + 1 return x end)
+              else if b then x = 1 end g() end
+              g()
+            end";
+        analyse(src, |_, cfg| {
+            let set = at(cfg, Op::LOADI, 0);
+            for pc in set + 1..at(cfg, Op::RETURN, 0) + 1 {
+                // Written again at the next.
+                if pc != at(cfg, Op::LOADI, 1) {
+                    assert!(cfg.live_in[pc].contains(3), "x at {pc}");
+                }
+            }
+        });
+    }
+
+    /// A local function that captures itself does not read its register.
+    #[test]
+    fn own_register_is_not_live() {
+        let src = "local function f(n)
+              local function fact(k) if k < 2 then return 1 end return k * fact(k - 1) end
+              return fact(n)
+            end";
+        analyse(src, |_, cfg| {
+            let pc = at(cfg, Op::CLOSURE, 0);
+            assert!(!cfg.live_in[pc].contains(1));
+        });
+    }
 }

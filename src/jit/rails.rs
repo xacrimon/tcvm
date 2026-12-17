@@ -17,7 +17,7 @@ const OPS_BOTH: &str = "\
     Param Jump Br Ret CallHelper Result";
 const OPS_HIGH: &str = "\
     Call CheckType IsType BoxI64 UnboxI64 ToF64 DivFloor ModFloor LuaShl LuaShr \
-    FToIExact FToLExact LToI AbsOvf FIDiv FMod Barrier NewTable GcCheck Arith Unm Compare Truthy \
+    FToIExact FToLExact LToI AbsOvf FIDiv FMod Barrier NewTable NewClosure GcCheck Arith Unm Compare Truthy \
     GetIndex SetIndex GetField SetField Concat Len ForStart ForStep ForLimit ForSkip \
     ForMore ForNext";
 const OPS_LOW: &str = "CallEntry CallDirect CallLevel";
@@ -40,8 +40,8 @@ fn ir_ops_are_the_listed_ones() {
 
 const HELPER_LIST: &str = "\
     FMod Sin Cos Tan Asin Acos Exp Log Log2 Log10 Pow Atan2 LibmFmod \
-    ArithCoerce Unm BNot Len Concat UpvalBarrier Barrier Closure ClosureOf \
-    Close BoxInt NewTable SetList VarargGet VarargTable TforNext TforIpairs TopArgs \
+    ArithCoerce Unm BNot Len Concat UpvalBarrier Barrier NewClosure NoteClosure \
+    OpenUpval Close BoxInt NewTable SetList VarargGet VarargTable TforNext TforIpairs TopArgs \
     VarargAll Mm IndexFn NewIndexFn Index GetStr SetStr NewIndex Type \
     GetMetatable SetMetatable RawGet RawSet RawLen ToString \
     ToNumber StrSub StrByte TInsert TRemove LandResults";
