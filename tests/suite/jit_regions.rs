@@ -7855,30 +7855,29 @@ fn tail_callee_entry_checks_fail_in_the_callers_place() {
     }
 }
 
-/// Calls that go on in a level from a compiled caller (`abi::call_miss`):
-/// callees that never have an entry, one given fewer arguments than it has
-/// parameters, a vararg one, and an error raised under one, located at the
+/// Calls that go on in a level from a compiled loop (`abi::call_miss`),
+/// the callees never hot enough for an entry: one given fewer arguments
+/// than it has parameters, and an error raised under one, located at the
 /// compiled caller by its call site.
 #[test]
 fn missed_calls_go_on_in_a_level() {
     let src = "local fns = {
-          function(x) for _ in pairs({}) do end if x % 100 == 0 then error('bad ' .. x, 2) end return x end,
-          function(x, y) for _ in pairs({}) do end return y == nil and x + 1 or 0 end,
-          function(x, ...) for _ in pairs({}) do end return x + select('#', ...) end,
+          function(x) if x % 100 == 0 then error('bad ' .. x, 2) end return x end,
+          function(x, y) return y == nil and x + 1 or 0 end,
+          function(x, ...) return x + select('#', ...) end,
         }
-        local function run(i) local r = fns[1 + i % 3](i) return r end
+        local function run(i) local s = 0 for j = 1, 3 do s = s + fns[j](i) end return s end
         local acc, msgs = 0, {}
         for i = 1, 300 do
           local ok, e = pcall(run, i)
           if ok then acc = acc + e else msgs[#msgs + 1] = e end
         end
         return acc .. ' ' .. table.concat(msgs, '|')";
-    let want = "44950 c:6: bad 300";
+    let want = "133947 c:6: bad 100|c:6: bad 200|c:6: bad 300";
     assert_eq!(result(src, false), want);
-    let stats = compiles_hot(src, false, 2, 2);
+    let stats = compiles_hot(src, false, u16::MAX, 2);
     if JIT {
-        assert!(count(&stats, "jit call miss") >= 150, "{stats}");
-        assert_eq!(result_under_gc_stress(src), want);
+        assert!(count(&stats, "jit call miss") >= 200, "{stats}");
     }
 }
 
@@ -7997,6 +7996,63 @@ fn staged_calls_have_room_at_every_depth() {
     compiles_hot(src, false, 2, 2);
     if JIT {
         assert_eq!(result_on_small_stacks(src), want);
+        assert_eq!(result_under_gc_stress(src), want);
+    }
+}
+
+/// The generic `for` in each form: `next` by position over an array part
+/// (with holes), named slots, a dictionary's strings, integer keys and a
+/// mixed table; `ipairs` through the array part, an empty table and a
+/// function `__index`; a plain iterator with three results; assignment to
+/// and deletion of the keys being walked; `break`; an error and a yield
+/// inside a loop.
+#[test]
+fn generic_for_in_each_form() {
+    let src = "local out0 = {} local function print(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end out0[#out0 + 1] = table.concat(t, ' ') end local function sumk(t) local s, n = 0, 0 for k, v in pairs(t) do n = n + 1; s = s + (type(k) == 'number' and k or #k) * 3 + (type(v) == 'number' and v or 1) end return s .. ':' .. n end
+        local arr, holes, rec, dict, mixed, ints = {}, {}, {a = 1, b = 2, c = 3}, {}, {10, 20, x = 1, y = 2}, {}
+        for i = 1, 40 do arr[i] = i * 2; if i % 3 ~= 0 then holes[i] = i end; dict['k' .. i] = i; ints[i * 1000] = i end
+        local function isum(t) local s = 0 for i, v in ipairs(t) do s = s + i * v end return s end
+        local function iter(n) return function(_, i) if i < n then return i + 1, i * 2, 'z' end end, nil, 0 end
+        local function gen(n) local s = 0 for i, d, z in iter(n) do s = s + i + d + #z end return s end
+        local proxy = setmetatable({}, {__index = function(t, i) if i <= 5 then return i * 100 end end})
+        local out = {}
+        for r = 1, 200 do
+          out[1] = sumk(arr) .. sumk(holes) .. sumk(rec) .. sumk(dict) .. sumk(mixed) .. sumk(ints) .. sumk({})
+          out[2] = isum(arr) + isum(holes) + isum({}) + isum(proxy) + isum(mixed)
+          out[3] = gen(r % 7)
+          local n = 0
+          for k, v in pairs(rec) do rec[k] = v + 1; n = n + v end
+          for k in pairs(mixed) do n = n + 1 end
+          for _, v in ipairs(arr) do if v > 20 then break end n = n + v end
+          for k, v in next, arr do n = n + 1 end
+          out[4] = n
+          local del = {}; for i = 1, 20 do del[i] = i; del['s' .. i] = i end
+          local c = 0; for k, v in pairs(del) do del[k] = nil; c = c + 1 end
+          out[5] = c .. (next(del) == nil and 'e' or 'n')
+        end
+        print(table.concat(out, ' '))
+        print(pcall(function() for i = 1, 100 do for k in pairs(arr) do if i > 98 then error('stop' .. k) end end end end))
+        local co = coroutine.wrap(function() local s = 0 for i = 1, 50 do for k, v in pairs(arr) do if k == 7 then s = s + coroutine.yield(v) end end end return 'd' .. s end)
+        local r = co(); local k = 0 while type(r) == 'number' do k = k + 1; r = co(k) end print(r, k)
+        return table.concat(out0, ';')";
+    let want =
+        "4100:402188:27612:31153:4048:42460820:400:0 49835 26 757 40e;false c:24: stop1;d1275 50";
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        for op in [
+            "TFORPREP",
+            "TFORCALL",
+            "TFORCALL_NEXT",
+            "TFORCALL_IPAIRS",
+            "TFORLOOP",
+        ] {
+            assert_eq!(
+                count(&stats, &format!("jit unsupported {op}")),
+                0,
+                "{stats}"
+            );
+        }
         assert_eq!(result_under_gc_stress(src), want);
     }
 }

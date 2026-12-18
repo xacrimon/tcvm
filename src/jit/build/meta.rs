@@ -61,8 +61,8 @@ impl<'gc> Builder<'_, 'gc> {
         (f, Known::None)
     }
 
-    /// Call `f` with `args`, staged above the window; its first result, or
-    /// nil, where `want`. `after` is the registers that outlive the call.
+    /// Call `f` with `args`, staged above the window, for `results` results:
+    /// the first, or nil; the others by `Op::Result`. `after` is the registers that outlive the call.
     /// The registers a cell may be open on are in their slots already
     /// (`store_shared`), and are read again where the arms meet
     /// (`reload_shared`): the builder's registers are not an arm's.
@@ -71,14 +71,14 @@ impl<'gc> Builder<'_, 'gc> {
         f: Val,
         known: Known,
         args: &[Val],
-        want: bool,
+        results: u8,
         after: RegSet,
     ) -> Val {
         let a = self.proto.max_stack_size;
         let Some(site) = self.e.sites.call(CallSite {
             a,
             b: args.len() as u8 + 1,
-            c: 1 + want as u8,
+            c: 1 + results,
             pc: self.pc,
             known,
         }) else {
@@ -166,7 +166,7 @@ impl<'gc> Builder<'_, 'gc> {
             };
             let (f, known) = self.metamethod(bit, px, py, s);
             let after = self.live_after(Some(a));
-            let v = self.staged_call(f, known, &args, true, after);
+            let v = self.staged_call(f, known, &args, 1, after);
             if !self.e.cur.is_none() {
                 self.e.leave(&mut on, [v]);
             }
@@ -215,7 +215,7 @@ impl<'gc> Builder<'_, 'gc> {
         if self.e.join(mm).is_some() {
             let (f, known) = self.looked_up(MetamethodBits::CONCAT, x, y, s);
             let after = self.live_after(Some(a));
-            let v = self.staged_call(f, known, &[x, y], true, after);
+            let v = self.staged_call(f, known, &[x, y], 1, after);
             if !self.e.cur.is_none() {
                 self.e.leave(&mut on, [v]);
             }
@@ -238,7 +238,7 @@ impl<'gc> Builder<'_, 'gc> {
         if self.e.arm(has) {
             let fp = self.e.proved(is, true, f, TypeSet::FUN);
             let after = self.live_after(Some(a));
-            let v = self.staged_call(fp, Known::None, &[x, x], true, after);
+            let v = self.staged_call(fp, Known::None, &[x, x], 1, after);
             if !self.e.cur.is_none() {
                 self.e.leave(&mut on, [v]);
             }
@@ -309,7 +309,7 @@ impl<'gc> Builder<'_, 'gc> {
             };
             if let Some((f, known)) = f {
                 let after = self.cfg.live_in[self.pc as usize];
-                let v = self.staged_call(f, known, &[l, r], true, after);
+                let v = self.staged_call(f, known, &[l, r], 1, after);
                 if !self.e.cur.is_none() {
                     // For the exits' states here; again where the arms meet.
                     self.reload_shared();

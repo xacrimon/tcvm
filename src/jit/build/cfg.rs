@@ -303,6 +303,8 @@ pub(crate) fn use_def(proto: &Prototype<'_>, i: Instruction, nregs: usize) -> Us
             for r in a + TFOR_VARS as usize..a + TFOR_VARS as usize + b {
                 def(r);
             }
+            // The position a walk keeps.
+            def(a + 3);
         }
         TFORLOOP => u(a + TFOR_VARS as usize),
         SETLIST => {

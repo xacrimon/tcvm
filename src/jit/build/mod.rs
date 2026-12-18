@@ -6,6 +6,7 @@
 //! parameter stays generic, carrying what its feedback speculates.
 
 pub(crate) mod cfg;
+mod forin;
 mod invert;
 pub(crate) mod meta;
 mod tables;
@@ -1412,6 +1413,9 @@ impl<'gc> Builder<'_, 'gc> {
             }
             CALL | CALL_R0 | CALL_R1 | CALLS | CALLS_R0 | CALLS_R1 => self.call(i),
             TAILCALL => self.tail_call(i),
+            TFORPREP => self.tforprep(pc, i, fall.unwrap()),
+            TFORCALL | TFORCALL_NEXT | TFORCALL_IPAIRS => self.tforcall(i),
+            TFORLOOP => self.tforloop(i, fall.unwrap(), jump.unwrap()),
             FORPREP => self.forprep(pc, i, fall.unwrap(), jump.unwrap()),
             // A loop's kind is its form's, unless its site or its `FORPREP`'s
             // saw the other since (a compiled float loop that met integers
