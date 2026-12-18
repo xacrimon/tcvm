@@ -403,10 +403,11 @@ fn compile_once<'gc>(
     {
         if config.dev.dump.asm {
             eprintln!(
-                "-- jit asm {} pc{pc} at {start:p}, {} bytes, entry +{:#x}",
+                "-- jit asm {} pc{pc} at {start:p}, {} bytes, entry +{:#x}, cold +{:#x}",
                 chunk_name(closure),
                 code.len(),
-                em.entry
+                em.entry,
+                em.cold
             );
             crate::jit::backend::code::disassemble(start as usize, &code, &[]);
         }

@@ -118,6 +118,10 @@ pub(crate) struct Emitted {
     pub(crate) asm: Asm,
     /// Where the interpreter enters (`JIT_ENTRY`/`JIT_LOOP`).
     pub(crate) entry: u32,
+    /// Where the cold blocks start, for the asm dump: past the hot blocks
+    /// (`Layout::hot`).
+    #[cfg(feature = "tcvm-dev")]
+    pub(crate) cold: u32,
     pub(crate) num_spills: u32,
     /// Bytes of the native frame.
     pub(crate) frame_size: u32,

@@ -124,8 +124,14 @@ pub(crate) fn emit(s: &Selected, out: &Output, fast: Option<Fast>) -> Result<Emi
     let entries = fast.map(|f| em.entries(&f, s.lazy));
     // Each call's return address.
     let mut returns: Vec<(usize, Label)> = Vec::new();
+    #[cfg(feature = "tcvm-dev")]
+    let cold = em.a.new_label();
     for (at, &b) in laid.iter().enumerate() {
         let next = laid.get(at + 1).map(|&x| em.labels[x as usize]);
+        #[cfg(feature = "tcvm-dev")]
+        if at == hot {
+            em.a.bind(cold);
+        }
         // A rotated loop's top, past the jump into its header: padding
         // there never runs.
         if tops.contains(&b) && em.a.after_jump() {
@@ -146,6 +152,10 @@ pub(crate) fn emit(s: &Selected, out: &Output, fast: Option<Fast>) -> Result<Emi
                 }
             }
         }
+    }
+    #[cfg(feature = "tcvm-dev")]
+    if hot == laid.len() {
+        em.a.bind(cold);
     }
     for k in 0..em.stubs.len() {
         let (stub, i, edge, to) = em.stubs[k];
@@ -274,6 +284,8 @@ pub(crate) fn emit(s: &Selected, out: &Output, fast: Option<Fast>) -> Result<Emi
             .collect(),
         sites,
         entry: at(dispatch),
+        #[cfg(feature = "tcvm-dev")]
+        cold: at(cold),
         num_spills: out.num_spillslots as u32,
         frame_size: em.frame,
         region_word: at(em.region_word),
