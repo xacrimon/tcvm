@@ -7,7 +7,7 @@ use crate::env::value::Value;
 use crate::instruction::Instruction;
 use crate::jit::ir::Val;
 use crate::jit::ir::fields::Field;
-use crate::jit::ir::ops::{Cc, ExitTag, Helper, Op};
+use crate::jit::ir::ops::{Cc, ExitTag, Heaps, Helper, Op};
 use crate::jit::ir::types::{Rep, TypeSet};
 use crate::vm::frame::HDR;
 
@@ -53,8 +53,9 @@ impl<'gc> Builder<'_, 'gc> {
     }
 
     /// `VARARG a b`: `b - 1` extras, nil past the last, into `R[a..]`; or
-    /// all of them and `top` past them (`VarargAll`, which fails where the
-    /// stack must grow). From the vararg table, the interpreter's.
+    /// all of them, copied by a loop, and `top` past them, the frame leaving
+    /// where the stack must grow for them. From the vararg table, the
+    /// interpreter's.
     pub(super) fn vararg(&mut self, i: Instruction) {
         let (a, b) = (i.a(), i.b());
         if self.proto.needs_vararg_table {
@@ -62,7 +63,48 @@ impl<'gc> Builder<'_, 'gc> {
         }
         if b == 0 {
             let s = self.state();
-            self.e.helped(Helper::VarargAll, a as u32, &[], s);
+            let (nv, base) = self.extras();
+            let thread = self.e.emit(Op::Thread, Rep::Ptr, 0, 0, 0, 0);
+            let three = self.e.k64(Rep::I64, 3);
+            let first = self.e.k64(Rep::I64, a as u64);
+            let last = self.e.op2(Op::Add, Rep::I64, nv, first);
+            let end = self.e.load(Field::ThreadStackEnd, thread, 0);
+            let room = self.e.op2(Op::Sub, Rep::I64, end, base);
+            let room = self.e.op2(Op::Shr, Rep::I64, room, three);
+            let fits = self.e.cmp(Op::Cmp, Cc::Le, last, room);
+            let tag = ExitTag::Leave as u16;
+            (self.e).emit(Op::Guard, Rep::None, tag, fits.0, s.0, u32::MAX);
+            let stack = self.e.load(Field::ThreadStack, thread, 0);
+            let index = self.e.op2(Op::Sub, Rep::I64, base, stack);
+            let index = self.e.op2(Op::Shr, Rep::I64, index, three);
+            let top = self.e.op2(Op::Add, Rep::I64, index, last);
+            let field = Field::ThreadTop as u16;
+            (self.e).emit(Op::Store, Rep::None, field, thread.0, top.0, 0);
+            // The extras end at the header and `R[a]` is at or above the
+            // base: the ranges do not overlap.
+            let below = self.e.k64(Rep::I64, HDR as u64);
+            let from = self.e.op2(Op::Add, Rep::I64, nv, below);
+            let (zero, one) = (self.e.k64(Rep::I64, 0), self.e.k64(Rep::I64, 1));
+            let item = Field::StackItem as u16;
+            // Opened before the loop: what follows is outside it.
+            let mut on = self.e.new_join::<0>();
+            let (lp, [k]) = self.e.loop_open(Heaps::SLOT | Heaps::FRAME, s, [zero]);
+            let more = self.e.cmp(Op::Cmp, Cc::Lt, k, nv);
+            let (body, done) = self.e.fork(more, false, false);
+            if self.e.arm(body) {
+                let src = self.e.op2(Op::Sub, Rep::I64, k, from);
+                let v = (self.e).emit(Op::LoadIdx, Rep::Val, item, base.0, src.0, u32::MAX);
+                let dst = self.e.op2(Op::Add, Rep::I64, k, first);
+                (self.e).emit(Op::StoreIdx, Rep::None, item, base.0, dst.0, v.0);
+                let next = self.e.op2(Op::Add, Rep::I64, k, one);
+                self.e.loop_back(lp, [next]);
+            }
+            if self.e.arm(done) {
+                self.e.leave(&mut on, []);
+            }
+            if self.e.join(on).is_none() {
+                return;
+            }
             // What landed is in the slots, up to `top`.
             let after = self.cfg.live_in[self.pc as usize + 1];
             for r in after.iter().filter(|&r| r >= a as usize) {

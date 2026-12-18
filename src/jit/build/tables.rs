@@ -215,13 +215,18 @@ impl<'gc> Builder<'_, 'gc> {
         }
     }
 
-    /// `SETLIST`: the items, in their slots, into the table in `R[a]`.
+    /// `SETLIST`: the items, in their slots, into the table in `R[a]`;
+    /// `n` 0 for those up to `top`, the last of them there already.
     pub(super) fn setlist(&mut self, i: Instruction) {
         let (a, n) = (i.a(), i.b());
-        if n == 0 {
-            return self.deopt(ExitTag::Unsupported);
-        }
-        for r in a..=a + n {
+        let end = match n {
+            0 => match self.open_top.take() {
+                Some(t) => t,
+                None => return self.deopt(ExitTag::Unsupported),
+            },
+            _ => a + n + 1,
+        };
+        for r in a..end {
             let v = self.reg(r);
             self.e.emit(Op::SlotStore, Rep::None, r as u16, v.0, 0, 0);
         }

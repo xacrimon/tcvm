@@ -8324,3 +8324,95 @@ fn a_return_up_to_top_inside_a_generic_for() {
         assert!(count(&stats, "jit exit Leave") < 10, "{stats}");
     }
 }
+
+/// A metamethod that replaces itself in its class while a compiled frame
+/// calls it as a constant: the frame leaves behind the call, and the next
+/// call is the new one's.
+#[test]
+fn a_dependency_broken_inside_a_metamethod() {
+    compiles_to(
+        r##"
+          local n = 0
+          local mt = {}
+          local function second(a, b) n = n + 1; return a.v * 1000 + b end
+          mt.__add = function(a, b)
+            n = n + 1
+            if n == 40 then mt.__add = second end
+            return a.v + b
+          end
+          local o = setmetatable({v = 7}, mt)
+          local function sum(k)
+            local s = 0
+            for i = 1, k do s = s + o.v + (o + i) % 13 end
+            return s
+          end
+          local a = sum(30)
+          local b = sum(30)
+          return a .. " " .. b .. " " .. n"##,
+        "404 397 60",
+    );
+}
+
+/// A table on the right of a number at a site that saw its metamethod, then
+/// numbers given a metatable of their own: the left operand's is asked
+/// first, and the table's again once it is gone.
+#[test]
+fn a_number_gains_a_metatable_under_a_right_metamethod() {
+    compiles_to(
+        r##"
+          local mt = {__add = function(a, b) return (type(a) == "number" and a or a.v) + (type(b) == "number" and b or b.v) end}
+          local o = setmetatable({v = 5}, mt)
+          local function sum(k)
+            local s = 0
+            for i = 1, k do s = s + (i + o) end
+            return s
+          end
+          local a = sum(50)
+          debug.setmetatable(0, {__add = function(a, b) return 1000 end})
+          local b = sum(50)
+          debug.setmetatable(0, nil)
+          local c = sum(50)
+          return a .. " " .. b .. " " .. c"##,
+        "1525 50000 1525",
+    );
+}
+
+/// Every extra up to `top` by the copy loop, for a call, a return and a
+/// table constructor with and without items in front; none given; and
+/// more than the stack has room for, where the frame leaves and the
+/// interpreter grows it.
+#[test]
+fn varargs_up_to_top() {
+    let src = r##"
+          local function count(...) return select("#", ...) end
+          local function pack(...) return {...} end
+          local function lead(a, ...) return {a, 10, ...} end
+          local function pass(...) return count(...) end
+          local function back(...) return ... end
+          local function sum(...) local s = 0 for _, v in ipairs({...}) do s = s + v end return s end
+          local function many(n) local t = {} for i = 1, n do t[i] = i end return t end
+          local out = {}
+          for i = 1, 60 do
+            local t = pack(i, i + 1, nil, i + 3)
+            local u = lead(i, i * 2, i * 3)
+            local a, b, c = back(i, nil, i + 2)
+            out[1] = #t .. ":" .. tostring(t[3]) .. ":" .. t[4] .. ":" .. #pack() .. ":" .. #u .. ":" .. u[4]
+            out[2] = pass() + pass(nil) + pass(1, 2, 3) + (a + c) + tostring(b):len() + sum(1, 2, 3, i)
+          end
+          -- More extras than the frame has room for: the stack grows.
+          local big = many(3000)
+          out[3] = count(table.unpack(big)) + #pack(table.unpack(big)) + sum(table.unpack(big))
+          out[4] = select("#", back(table.unpack(big)))
+          return table.concat(out, " ")"##;
+    compiles_to(src, "2:nil:63:0:4:180 195 4507500 3000");
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        for op in ["VARARG", "SETLIST", "VARARGPREP"] {
+            assert_eq!(
+                count(&stats, &format!("jit unsupported {op}")),
+                0,
+                "{stats}"
+            );
+        }
+    }
+}

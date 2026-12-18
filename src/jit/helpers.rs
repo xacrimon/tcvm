@@ -64,8 +64,6 @@ pub(crate) fn address(h: Helper) -> usize {
         Helper::VarargTable => jit_vararg_table as _,
         Helper::TforNext => jit_tfor_next as _,
         Helper::TforIpairs => jit_tfor_ipairs as _,
-        Helper::TopArgs => jit_top_args as _,
-        Helper::VarargAll => jit_vararg_all as _,
         Helper::Index => jit_index as _,
         Helper::GetStr => jit_get_str as _,
         Helper::SetStr => jit_set_str as _,
@@ -478,37 +476,6 @@ pub(crate) extern "C" fn jit_setlist(
         ctx.mutation().backward_barrier(Gc::erase(t.inner()), None);
     }
     unsafe { t.borrow_mut_barriered() }.set_list(ctx.mutation(), off, items);
-}
-
-/// The arguments of the CALL at `R[a]` up to `top`.
-pub(crate) extern "C" fn jit_top_args(
-    thread: *mut ThreadState<'static>,
-    base: *mut Value<'static>,
-    a: u64,
-) -> i32 {
-    let ts = unsafe { &*thread };
-    (ts.top - ts.slot_index(base) - a as usize - frame::HDR) as i32
-}
-
-/// `VARARG a 0`: every extra into `R[a..]` and `top` after them, as
-/// `op_vararg` does; a failure where the stack must grow first.
-pub(crate) extern "C" fn jit_vararg_all(
-    thread: *mut ThreadState<'static>,
-    base: *mut Value<'static>,
-    a: u64,
-) -> u64 {
-    let ts = unsafe { &mut *thread };
-    let nv = unsafe { frame::nv(base) };
-    let target = unsafe { base.add(a as usize) };
-    let end = unsafe { target.add(nv) };
-    if end.cast_const() > ts.stack_end {
-        return HELPER_FAIL_VAL;
-    }
-    ts.top = ts.slot_index(end);
-    // The extras end at the header and the target starts at or above the
-    // base, so the ranges don't overlap.
-    unsafe { land_results(target, base.sub(frame::HDR + nv), nv, nv) };
-    0
 }
 
 /// A call's `n` results, all wanted, from `R[a]` on, and `top` past them:

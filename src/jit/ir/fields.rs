@@ -120,6 +120,8 @@ fields! {
     // The thread's first slot and its `top`, a slot's index.
     ThreadStack layout::THREAD_STACK, 8 Ptr ANY IMMUTABLE false;
     ThreadTop layout::THREAD_TOP, 8 I64 ANY FRAME  false;
+    // The end of the stack's committed slots, which a call may move.
+    ThreadStackEnd layout::THREAD_STACK_END, 8 Ptr ANY FRAME false;
     // The collector's allocation counter and its threshold, from the
     // arena's metrics.
     GcUsed   layout::GC_CHECK, 8 I64 ANY GC        false;

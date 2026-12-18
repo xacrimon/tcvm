@@ -624,8 +624,6 @@ pub(crate) fn cold_address(h: crate::jit::ir::ops::Helper) -> usize {
         | H::VarargTable
         | H::TforNext
         | H::TforIpairs
-        | H::TopArgs
-        | H::VarargAll
         | H::GetStr
         | H::SetStr
         | H::NewIndex

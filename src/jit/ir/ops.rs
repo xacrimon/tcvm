@@ -921,8 +921,6 @@ helpers! {
     VarargTable  BASE   1 ()            Val  ANY [] [SLOT] [ALLOCS];
     TforNext     BASE   1 ()            Val  ANY [SLOT FIELD ARR SHAPE] [SLOT] [ALLOCS];
     TforIpairs   RT     0 (Val Val)     Val  ANY [ARR FIELD META] [] [];
-    TopArgs      STACK  1 ()            I32  ANY [FRAME] [] [];
-    VarargAll    STACK  1 ()            Val  ANY [FRAME] [SLOT FRAME] [];
     Mm           RT     1 (Val Val)     Val  ANY [LOOKUP] [LOOKUP] [ALLOCS];
     IndexFn      RT     0 (Val Val)     Val  ANY [LOOKUP] [LOOKUP] [ALLOCS];
     NewIndexFn   RT     0 (Val Val)     Val  ANY [LOOKUP] [LOOKUP] [ALLOCS];
