@@ -178,12 +178,13 @@ handler! {
                 .get_function()
                 .and_then(|f| f.as_lua())
                 .expect("an inlined Lua closure");
-            // A tail callee in the region frame's place: its header, the
-            // frame's vararg count kept as a compiled tail call keeps it.
+            // A tail callee in the region frame's place. Only in a frame of
+            // a fixed function (`vm::frame`: `d` is the function's own);
+            // nothing builds one until inlining is back.
             if fr.delta == 0 {
                 unsafe {
-                    let nv = frame::nv(fbase);
-                    frame::set_func_word(fbase, frame::lua_func_word(callee, nv));
+                    assert_eq!(frame::d(fbase), 0, "a tail callee inlined in a vararg frame");
+                    frame::set_func_word(fbase, frame::lua_func_word(callee, 0));
                     if fr.open {
                         frame::set_flags(fbase, frame::flag::HAS_OPEN);
                     }
@@ -213,6 +214,9 @@ handler! {
             if w & !frame::flag::MASK == 0 {
                 let r = crate::jit::backend::target::abi::ret_to_native;
                 frame::set_ret_word(base, w | crate::vm::abi::handler_bits(r));
+                // Its caller gets `BASE` back at the function slot.
+                let rec = thread!().record as *mut crate::vm::stack::EntryRecord;
+                (*rec).lower_base(8 * frame::d(base));
             }
         }
         base = fbase;

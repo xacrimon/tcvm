@@ -232,7 +232,7 @@ impl<'gc> DerefMut for ValueStack<'gc> {
 // instead, as in LuaJIT and PUC, so every slot below the live region holds a
 // marked object or a primitive and every slot above holds nil. Header words are
 // skipped except word 0, traced as the frame's function, and dead words 2 and
-// 3, cleared (`vm::frame`). A compiled frame below a level keeps values in its
+// 3, cleared (`vm::frame`), as is what lies dead below a vararg frame's extras. A compiled frame below a level keeps values in its
 // native frame and in the home slots of the registers its call site's snapshot
 // names; the rest of its window is cleared. Writing through `&self` is sound
 // because collection runs outside `mutate`, with no borrow of the thread
@@ -278,6 +278,17 @@ unsafe impl<'gc> Collect<'gc> for ThreadState<'gc> {
                 _ => cc.trace(window),
             }
             upper = bi - frame::HDR;
+            // A vararg function's frame (`vm::frame`): below its header the
+            // extras, then dead slots a compiled caller may not have written,
+            // down to the function slot, whose word 0 is no value.
+            let d = (f.func >> 48) as usize;
+            if !f.is_native() && d > 0 {
+                let fs = upper - d;
+                let extras = fs + frame::HDR + f.closure().num_params as usize;
+                stack[fs + 1..extras].fill(Value::nil());
+                cc.trace(&stack[extras..upper]);
+                upper = fs;
+            }
         }
         cc.trace(&stack[..upper]);
         cc.trace(&self.open_upvalues);

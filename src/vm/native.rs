@@ -485,7 +485,7 @@ handler! {
 
     /// TAILCALL of a native: run it on the window `R[a+4] ..` and
     /// return its results from this frame, which writes no header of its
-    /// own. An action converts this frame into the native's frame in place.
+    /// own. An action makes this frame the native's.
     entry fn tailcall_native {
         let call = insn.as_insn();
         let (a, b) = call.ab();
@@ -515,17 +515,22 @@ handler! {
             let err = crate::vm::debug::locate_unframed(rt, ts, out.into_error());
             throw!(err)
         }
-        // The native takes this frame's place: its window moves down to
-        // `base`, so its results land where this frame's would. Volatile as
-        // in `frame::write_hdr`.
+        // The native takes this frame's place, laid out at its function
+        // slot like any tail callee (`vm::frame`), so its results land where
+        // this frame's would. Volatile as in `frame::write_hdr`.
         let n = ts.top - win;
-        ts.stack.copy_within(win..win + n, bi);
-        ts.top = bi + n;
+        let nb = bi - unsafe { frame::d(base) };
+        let (rw, caller, cpc) = unsafe { (frame::ret_word(base), frame::caller_base(base), frame::caller_pc(base)) };
+        ts.stack.copy_within(win..win + n, nb);
+        ts.top = nb + n;
+        base = ts.slot_ptr(nb);
+        ts.top_base = base;
         unsafe {
             let h = frame::hdr(base);
             h.write_volatile(NativeHdr { at: 0, cont: 0, ok: ok::CONT }.pack(nc));
-            let rw = h.add(1).read() & !(flag::HAS_OPEN | flag::HAS_TBC);
-            h.add(1).write_volatile(rw | flag::NATIVE);
+            h.add(1).write_volatile((rw & !(flag::HAS_OPEN | flag::HAS_TBC)) | flag::NATIVE);
+            h.add(2).write_volatile(caller as usize as u64);
+            h.add(3).write_volatile(cpc as usize as u64);
         }
         tail!(native_act, pc = unsafe { base.sub(HDR) } as *const Instruction, insn = Slot::from_raw(out.raw()))
     }

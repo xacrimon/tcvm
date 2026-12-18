@@ -1,7 +1,7 @@
-//! A frame a tail-called native takes over (its action converts the frame
-//! into the native's) loses its vararg count, which neither the `xpcall`
-//! handler nor a RETURN's `__close` continuation may need. Expected values
-//! from Lua 5.5.1.
+//! A tail-called native whose action takes over the frame is laid out at
+//! the frame's function slot, below a vararg function's extras, where the
+//! `xpcall` handler and a RETURN's `__close` continuation still find what
+//! they keep. Expected values from Lua 5.5.1.
 
 use crate::common::ok;
 

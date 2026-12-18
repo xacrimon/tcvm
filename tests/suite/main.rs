@@ -97,5 +97,6 @@ mod tostring_metamethods;
 mod type_metatables;
 mod upvalues;
 mod utf8_lib;
+mod vararg_frames;
 mod vararg_materialized;
 mod weak_tables;

@@ -129,7 +129,11 @@ handler! {
     /// back at the end of its results.
     cont fn ret_return {
         let (caller, cpc) = caller!();
-        thread!().set_top_unchecked(unsafe { frame::results_end(caller) });
+        // Below the function slot of the frame that returned: a native's
+        // header is there, a Lua frame's `d` above it.
+        let d = if unsafe { frame::is_native(base) } { 0 } else { unsafe { frame::d(base) } };
+        let end = unsafe { base.sub(frame::HDR + d + 1).read() };
+        thread!().set_top_unchecked(unsafe { end.get_small().unwrap_unchecked() } as usize);
         resume!(caller, unsafe { cpc.sub(1) })
     }
 }

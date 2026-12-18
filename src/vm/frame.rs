@@ -3,7 +3,7 @@
 //! Every frame, Lua or native, has four words below its base:
 //!
 //! ```text
-//!  base-4  func    function cell | nv << 48      native: function cell | at << 48 | cont << 56 | ok << 62
+//!  base-4  func    function cell | d << 48       native: function cell | at << 48 | cont << 56 | ok << 62
 //!  base-3  ret     continuation handler (`abi::handler_bits`) | flags
 //!  base-2  caller  the caller's base, null for a thread's bottom frame
 //!  base-1  pc      the caller's resume pc
@@ -13,8 +13,25 @@
 //! skips words 1 to 3, clearing 2 and 3 where they are dead
 //! (`Frame::caller_words_dead`): left holding a value from before, a later
 //! frame would find it among its unwritten registers after the object died.
-//! Only VARARG and TAILCALL use a frame's vararg count, so it is dead once
-//! the frame's RETURN runs, and a TAILCALL of a native drops it.
+//!
+//! A call puts its callee at the function slot `F` and the arguments after
+//! it. A fixed function's header is there. A vararg function's header and
+//! parameters are copied above the arguments (`ops::call::fixup_entry`), so
+//! its extras lie right below its header:
+//!
+//! ```text
+//!  fixed:   F [w0 w1 w2 w3] [params][registers]                             d = 0
+//!  vararg:  F [w0 -- -- --] [np dead][extras] [w0 w1 w2 w3] [params][registers]
+//!                                                         d = HDR + np + nv
+//! ```
+//!
+//! `d` is the slots from `F` to the header. Word 0 is the same at both ends
+//! and written only when the frame is laid out, so `F` is found from the base
+//! and the base from `F`. It is the function's own: 0 for every frame of a
+//! fixed function, as a tail call lays its callee out afresh at `F`. `F`'s
+//! other words and the `np` slots after it are dead, and a compiled caller
+//! may not have written them: the tracer clears them. A native's top bits are
+//! its own, so `d` is read from Lua frames only.
 
 use crate::dmm::Gc;
 use crate::env::function::{FunctionKind, LuaFn, NativeClosure};
@@ -160,30 +177,31 @@ pub(crate) unsafe fn native_closure_of<'gc>(func: u64) -> &'gc NativeClosure<'gc
     }
 }
 
-/// A Lua frame's vararg count.
+/// The slots from a Lua frame's function slot to its header (module docs).
 #[inline(always)]
-pub(crate) unsafe fn nv<'gc>(base: *mut Value<'gc>) -> usize {
+pub(crate) unsafe fn d<'gc>(base: *mut Value<'gc>) -> usize {
     unsafe { (func_word(base) >> 48) as usize }
 }
 
-/// Where a returning Lua frame's results end, kept in the `nv` bits while
-/// its `__close` calls run.
+/// `d` of a frame of a vararg function of `np` parameters with `nv` extras.
 #[inline(always)]
-pub(crate) unsafe fn results_end<'gc>(base: *mut Value<'gc>) -> usize {
-    unsafe { nv(base) }
+pub(crate) fn vararg_d(np: usize, nv: usize) -> usize {
+    HDR + np + nv
 }
 
+/// A Lua frame's vararg count.
 #[inline(always)]
-pub(crate) unsafe fn set_results_end<'gc>(base: *mut Value<'gc>, end: usize) {
-    const _: () =
-        assert!(crate::env::thread::MAX_STACK + crate::env::thread::NATIVE_SLACK < 1 << 16);
-    unsafe { set_func_word(base, (func_word(base) & PTR_MASK) | (end as u64) << 48) }
+pub(crate) unsafe fn nv<'gc>(base: *mut Value<'gc>) -> usize {
+    // 0 for a fixed function, whose `d` is 0.
+    unsafe { d(base).saturating_sub(HDR + closure(base).num_params as usize) }
 }
 
 /// A Lua frame's word 0.
 #[inline(always)]
-pub(crate) fn lua_func_word(f: LuaFn<'_>, nv: usize) -> u64 {
-    f.as_ptr() as usize as u64 | (nv as u64) << 48
+pub(crate) fn lua_func_word(f: LuaFn<'_>, d: usize) -> u64 {
+    const _: () =
+        assert!(crate::env::thread::MAX_STACK + crate::env::thread::NATIVE_SLACK < 1 << 16);
+    f.as_ptr() as usize as u64 | (d as u64) << 48
 }
 
 /// A native frame's word 0 fields.
@@ -532,10 +550,14 @@ impl<'gc> Walk<'gc> {
             let (site, _) = (*region)
                 .site(ra)
                 .expect("a return address without its site");
+            // A record's child is the function slot's base already
+            // (`vm::stack::EntryRecord::x`); a compiled frame's is its own.
             let base = if first && site.level {
                 child
-            } else {
+            } else if first {
                 child.sub(site.hdr as usize + HDR)
+            } else {
+                child.sub(d(child) + site.hdr as usize + HDR)
             };
             let f = Frame {
                 base,

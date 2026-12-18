@@ -211,11 +211,23 @@ pub(crate) struct EntryRecord {
 
 #[cfg(jit)]
 impl EntryRecord {
-    /// `BASE` of the compiled code that started the level.
+    /// `BASE` of the compiled code that started the level, as it gets it
+    /// back: its own for a level's call, else the base at the function slot of
+    /// the level's first frame, where a compiled callee returns with it
+    /// (`vm::frame`).
     pub(crate) fn base(&self) -> usize {
         cfg_select! {
             target_arch = "aarch64" => self.x[0],
             _ => self.base,
+        }
+    }
+
+    /// Lower that `BASE` by `bytes`: the level's first frame is a fast-called
+    /// one that left compiled code with `BASE` at its header.
+    pub(crate) fn lower_base(&mut self, bytes: usize) {
+        cfg_select! {
+            target_arch = "aarch64" => self.x[0] -= bytes,
+            _ => self.base -= bytes,
         }
     }
 }

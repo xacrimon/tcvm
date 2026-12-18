@@ -9,10 +9,11 @@ use crate::vm::frame::{self, HDR, copy_values, fill_nil, flag, land_results, lua
 use crate::vm::ops::meta::resolve_call_chain;
 use crate::vm::unwind::OpError;
 
-/// Nil-fill the parameters the `nargs` arguments at header `hdr` leave
-/// unsupplied and, for a vararg callee, rotate the extras below the header:
-/// `[H][p..][e..]` becomes `[e..][H][p..]`. Returns the vararg count,
-/// or `Err` when the callee's window would cross the stack limit.
+/// Lay out `callee`'s frame for the call at the function slot `hdr` with
+/// `nargs` arguments (`vm::frame`): the parameters they leave unsupplied are
+/// nil, and a vararg callee's header and parameters are copied above the
+/// arguments, word 0 at both ends given `d`. Returns `d`, the header being at
+/// `hdr + d`, or `Err` when the callee's window would cross the stack limit.
 #[inline(never)]
 pub(crate) fn fixup_entry<'gc>(
     ts: &mut ThreadState<'gc>,
@@ -21,22 +22,28 @@ pub(crate) fn fixup_entry<'gc>(
     callee: LuaFn<'gc>,
 ) -> Result<usize, ()> {
     let np = callee.num_params as usize;
-    let nv = if callee.is_vararg {
-        nargs.saturating_sub(np)
+    let d = if callee.is_vararg {
+        frame::vararg_d(np, nargs.saturating_sub(np))
     } else {
         0
     };
     let args = hdr + HDR;
-    if !ts.ensure_frame_slots(args + nv + callee.max_stack_size as usize) {
+    if !ts.ensure_frame_slots(args + d + callee.max_stack_size as usize) {
         return Err(());
     }
     for i in nargs..np {
         ts.stack[args + i] = Value::nil();
     }
-    if nv > 0 {
-        ts.stack[hdr..args + np + nv].rotate_left(HDR + np);
+    if d > 0 {
+        ts.stack.copy_within(hdr..args + np, hdr + d);
+        let w = lua_func_word(callee, d);
+        // SAFETY: both headers are inside the slots ensured above.
+        unsafe {
+            ts.slot_ptr(hdr).cast::<u64>().write(w);
+            ts.slot_ptr(hdr + d).cast::<u64>().write(w);
+        }
     }
-    Ok(nv)
+    Ok(d)
 }
 
 /// Publish the caller of an `enter` path before the stack may grow:
@@ -302,11 +309,11 @@ handler! {
         let hdr = bi + a as usize;
         let callee = unsafe { LuaFn::from_function_unchecked(ts.stack[hdr].get_function().unwrap_unchecked()) };
         let nargs = call_nargs(ts, b, hdr + HDR);
-        let Ok(nv) = fixup_entry(ts, hdr, nargs, callee) else {
+        let Ok(d) = fixup_entry(ts, hdr, nargs, callee) else {
             raise!(OpError::StackOverflow)
         };
-        let hdr = ts.slot_ptr(hdr + nv);
-        unsafe { frame::write_hdr(hdr, lua_func_word(callee, nv), handler_bits(rt.ret(c)), base, pc) };
+        let hdr = ts.slot_ptr(hdr + d);
+        unsafe { frame::write_hdr(hdr, lua_func_word(callee, d), handler_bits(rt.ret(c)), base, pc) };
         set_closure!(callee);
         base = unsafe { hdr.add(HDR) };
         start!(pc, rt, callee)
@@ -439,11 +446,12 @@ handler! {
         let hdr = ts.slot_index(pc as *const Value<'gc>);
         enter_sync!(base, ts, hdr);
         let callee = unsafe { LuaFn::from_function_unchecked(ts.stack[hdr].get_function().unwrap_unchecked()) };
-        let Ok(nv) = fixup_entry(ts, hdr, nargs, callee) else {
+        // Words 1 to 3 go up with a vararg callee's header.
+        let Ok(d) = fixup_entry(ts, hdr, nargs, callee) else {
             enter_raise!(rt, base, pc, ts, hdr, OpError::StackOverflow)
         };
-        let hdr = ts.slot_ptr(hdr + nv);
-        unsafe { hdr.cast::<u64>().write(lua_func_word(callee, nv)) };
+        let hdr = ts.slot_ptr(hdr + d);
+        unsafe { hdr.cast::<u64>().write(lua_func_word(callee, d)) };
         set_closure!(callee);
         base = unsafe { hdr.add(HDR) };
         start!(pc, rt, callee)
@@ -463,8 +471,9 @@ handler! {
     }
 
     /// `return R[a](R[a+4], ...)`. Fast path: a non-vararg Lua callee whose
-    /// window fits, from a frame with nothing to close. The callee
-    /// takes over this frame's header, so it returns to this frame's caller.
+    /// window fits, from a frame of a fixed function with nothing to close.
+    /// The callee takes over this frame's header, so it returns to this
+    /// frame's caller.
     op fn op_tailcall {
         let (a, b) = insn.ab();
         let fv = reg![a];
@@ -481,7 +490,11 @@ handler! {
                 let ts = thread!();
                 let flags = unsafe { frame::flags(base) };
                 let fits = unsafe { base.add(p.max_stack_size as usize) }.cast_const() <= ts.stack_end;
-                if crate::utils::hint::likely(flags & (flag::HAS_OPEN | flag::HAS_TBC) == 0 && !p.is_vararg && fits) {
+                // In place only where the header is at the function slot.
+                let d = unsafe { frame::d(base) };
+                if crate::utils::hint::likely(
+                    flags & (flag::HAS_OPEN | flag::HAS_TBC) == 0 && d == 0 && !p.is_vararg && fits,
+                ) {
                     let callee = unsafe { LuaFn::from_function_unchecked(f) };
                     let src = unsafe { base.add(a as usize + HDR) };
                     let nargs = call_nargs(ts, b, ts.slot_index(src));
@@ -491,10 +504,7 @@ handler! {
                         if nargs < np {
                             fill_nil(base.add(nargs), np - nargs);
                         }
-                        // The frame keeps its vararg count: its results
-                        // still land where its caller expects.
-                        let w = frame::func_word(base) & !frame::PTR_MASK;
-                        frame::set_func_word(base, w | callee.as_ptr() as usize as u64);
+                        frame::set_func_word(base, lua_func_word(callee, 0));
                     }
                     closure = callee;
                     start!(pc, rt, callee)
@@ -505,8 +515,9 @@ handler! {
     }
 
     /// TAILCALL through a `__call` chain, from a frame with upvalues to
-    /// close, into a callee whose window must be grown, or into a vararg
-    /// callee, whose header moves to leave room for its extras.
+    /// close or of a vararg function, into a callee whose window must be
+    /// grown, or into a vararg callee: the callee is laid out at this frame's
+    /// function slot, as its caller's call would have laid it out.
     slow fn tailcall_slow {
         let call = insn_at!();
         let (a, b) = call.ab();
@@ -532,10 +543,7 @@ handler! {
             tail!(entry, insn = Slot::insn(call), closure = Slot::native(nc))
         };
         let callee = unsafe { LuaFn::from_function_unchecked(f) };
-        // The results go to this frame's function slot in its caller, below
-        // any extras.
-        let nv_old = unsafe { frame::nv(base) };
-        let f_slot = bi - HDR - nv_old;
+        let f_slot = bi - HDR - unsafe { frame::d(base) };
         // No TAILCALL is emitted inside a `<close>` scope, so `HAS_TBC` only
         // marks scopes that already closed.
         debug_assert!(!crate::vm::ops::control::has_tbc_from(ts, bi));
@@ -544,22 +552,27 @@ handler! {
         crate::vm::ops::control::close_upvalues(rt.mutation(), ts, bi);
         // Room first, while the header is intact.
         let np = callee.num_params as usize;
-        let nv = if callee.is_vararg { nargs.saturating_sub(np) } else { 0 };
-        if !ts.ensure_frame_slots(f_slot + HDR + nv + callee.max_stack_size as usize) {
+        let d = if callee.is_vararg { frame::vararg_d(np, nargs.saturating_sub(np)) } else { 0 };
+        if !ts.ensure_frame_slots(f_slot + HDR + d + callee.max_stack_size as usize) {
             raise!(OpError::StackOverflow)
         }
+        // Before the arguments overwrite the header.
         let (rword, caller, cpc) = unsafe { (frame::ret_word(base), frame::caller_base(base), frame::caller_pc(base)) };
-        // Arguments down to where a fixed callee's would be; the copy is
-        // ascending, so the overlap is safe.
         let src = hdr + HDR;
         ts.stack.copy_within(src..src + nargs, f_slot + HDR);
-        let Ok(nv) = fixup_entry(ts, f_slot, nargs, callee) else {
+        unsafe {
+            frame::write_hdr(
+                ts.slot_ptr(f_slot),
+                lua_func_word(callee, 0),
+                rword & !(flag::HAS_OPEN | flag::HAS_TBC),
+                caller,
+                cpc,
+            )
+        };
+        let Ok(d) = fixup_entry(ts, f_slot, nargs, callee) else {
             unreachable!("the window was grown above")
         };
-        let hdr = ts.slot_ptr(f_slot + nv);
-        unsafe {
-            frame::write_hdr(hdr, lua_func_word(callee, nv), rword & !(flag::HAS_OPEN | flag::HAS_TBC), caller, cpc)
-        };
+        let hdr = ts.slot_ptr(f_slot + d);
         set_closure!(callee);
         base = unsafe { hdr.add(HDR) };
         start!(pc, rt, callee)
@@ -608,12 +621,14 @@ handler! {
                 Ok(c) => c,
                 Err(err) => throw!(err),
             };
-            // The call goes past the frame and the results, whose end the
-            // RETURN finds through `top` again.
+            // The call goes past the frame and the results. Their end, which
+            // the RETURN finds through `top` again, is kept in the slot below
+            // the call's function slot (`meta::ret_return`).
             let max_stack = unsafe { frame::closure(base) }.max_stack_size as usize;
-            let hdr = (vals + n).max(bi + max_stack);
+            let mark = (vals + n).max(bi + max_stack);
+            let hdr = mark + 1;
             ts.ensure_slots(hdr + HDR + 1);
-            unsafe { frame::set_results_end(base, vals + n) };
+            ts.stack[mark] = Value::small((vals + n) as i32);
             let hdr = ts.slot_ptr(hdr);
             unsafe {
                 frame::write_hdr(hdr, tm.to_raw(), handler_bits(crate::vm::ops::meta::ret_return), base, pc);
