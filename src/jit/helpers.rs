@@ -19,10 +19,8 @@ use crate::lua::{Context, State};
 use crate::vm::frame::{self, NativeHdr, land_results};
 use crate::vm::native::{NativeOut, caught, continued, invoke, ok, set_wait, tag};
 use crate::vm::num::{self, ArithOp, SlowNum};
-#[cfg(feature = "tcvm-dev")]
-use crate::vm::ops::control::has_tbc_from;
 use crate::vm::ops::control::{
-    close_upvalues, has_open_from, open_upvalue, vararg_get, vararg_table,
+    close_upvalues, has_open_from, has_tbc_from, open_upvalue, vararg_get, vararg_table,
 };
 use crate::vm::ops::meta::{
     IndexChain, NewIndexChain, binop_metamethod, walk_index_chain, walk_newindex_chain,
