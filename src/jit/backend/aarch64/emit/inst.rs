@@ -1,7 +1,6 @@
 //! One allocated `MInst` to its machine instruction. Registers come from
 //! the instruction's allocations; the pinned `BASE` and `THREAD`, and the
-//! stack registers inside the frame pseudo-instructions, are the only ones
-//! named here (`jit::rails`).
+//! stack registers inside the frame pseudo-instructions.
 
 use super::{Direct, Em};
 use crate::jit::backend::aarch64::abi::{self, BASE, THREAD};
