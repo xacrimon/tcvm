@@ -49,21 +49,10 @@ pub(crate) struct Dev {
     /// Log each compile's time per stage.
     pub(crate) time: bool,
     pub(crate) only: Option<String>,
-    #[expect(
-        dead_code,
-        reason = "not wired into the new compiler: open with the user"
-    )]
-    pub(crate) deopt_all: bool,
     /// Inline known small callees; `TCVM_JIT_INLINE=0` turns it off.
     pub(crate) inline: bool,
     /// An opcode compiled as if it had no code (`Lua::set_jit_unsupported`).
     pub(crate) unsupported: Option<crate::instruction::Op>,
-    /// Record each compile's allocation in this directory (`ra::corpus`).
-    #[expect(
-        dead_code,
-        reason = "not wired into the new compiler: open with the user"
-    )]
-    pub(crate) ra_capture: Option<String>,
 }
 
 #[cfg(feature = "tcvm-dev")]
@@ -155,10 +144,8 @@ impl Dev {
             check: flag("TCVM_JIT_CHECK") || cfg!(debug_assertions),
             time: flag("TCVM_JIT_TIME"),
             only: var("TCVM_JIT_ONLY"),
-            deopt_all: flag("TCVM_JIT_DEOPT_ALL"),
             unsupported: None,
             inline: var("TCVM_JIT_INLINE").is_none_or(|v| v != "0" && v != "off"),
-            ra_capture: var("TCVM_JIT_RA_CAPTURE"),
         }
     }
 }

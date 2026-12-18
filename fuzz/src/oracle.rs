@@ -106,7 +106,7 @@ impl Accepted {
 }
 
 /// A configuration a program runs under, named by what it sets: `off`, `default`, `hot`, or
-/// knobs joined by commas (`hc4,hl20,noinline,deopt,check,far,gc64`).
+/// knobs joined by commas (`hc4,hl20,noinline,check,far,gc64`).
 #[derive(Clone)]
 pub struct Mode {
     pub name: String,
@@ -128,7 +128,6 @@ impl Mode {
                 }
                 "off" => ("TCVM_JIT", "off"),
                 "noinline" => ("TCVM_JIT_INLINE", "0"),
-                "deopt" => ("TCVM_JIT_DEOPT_ALL", "1"),
                 "check" => ("TCVM_JIT_CHECK", "1"),
                 "far" => ("TCVM_JIT_FAR", "1"),
                 _ => [
@@ -170,12 +169,7 @@ pub fn modes(r: &mut Rng, big: bool) -> Vec<Mode> {
         let hc = *r.pick(&[1, 1, 2, 4, 16, 64]);
         let hl = *r.pick(&[1, 1, 2, 3, 5, 20, 57]);
         let mut name = format!("hc{hc},hl{hl}");
-        for (p, knob) in [
-            (0.3, "noinline"),
-            (0.3, "deopt"),
-            (0.4, "check"),
-            (0.1, "far"),
-        ] {
+        for (p, knob) in [(0.3, "noinline"), (0.4, "check"), (0.1, "far")] {
             if r.chance(p) {
                 name.push_str(&format!(",{knob}"));
             }

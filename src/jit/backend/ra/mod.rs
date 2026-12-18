@@ -22,8 +22,6 @@ macro_rules! clear {
 mod build;
 #[cfg(feature = "tcvm-dev")]
 pub(crate) mod checker;
-#[cfg(feature = "tcvm-dev")]
-pub(crate) mod corpus;
 mod resolve;
 mod scan;
 #[cfg(test)]
@@ -423,13 +421,6 @@ impl Ctx {
             build: build::Build::default(),
             resolve: resolve::Resolve::default(),
         }))
-    }
-
-    /// Allocate `f`'s registers, its blocks taken in `order`: the first
-    /// `hot` of them hot, the rest (exits, cold arms) after them all.
-    #[cfg(test)]
-    pub(crate) fn env(&self) -> &Env {
-        &self.0.ra.env
     }
 
     pub(crate) fn run(&mut self, f: &VCode, order: &[u32], hot: usize) -> Result<Output, String> {

@@ -512,8 +512,6 @@ fn compile_once<'gc>(
                 .collect(),
             shapes: shapes.into_boxed_slice(),
             exits: exits.into_boxed_slice(),
-            #[cfg(feature = "tcvm-dev")]
-            fired: Box::new([]),
             snaps: snaps.into_boxed_slice(),
             consts: consts.into_boxed_slice(),
             proto: closure.proto,

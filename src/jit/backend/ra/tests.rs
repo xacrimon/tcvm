@@ -768,8 +768,7 @@ fn check_sites(v: &VCode, abi: &CAbi, out: &Output) -> Result<(), String> {
 }
 
 /// 300 functions by default; `TCVM_RA_CASES` runs more (a change to the
-/// allocator wants 100k or more, in a release build), from `TCVM_RA_SEED`;
-/// `TCVM_RA_RECORD=dir` records each (`corpus`).
+/// allocator wants 100k or more, in a release build), from `TCVM_RA_SEED`.
 #[test]
 fn random_functions_allocate_correctly() {
     let env = env();
@@ -782,94 +781,16 @@ fn random_functions_allocate_correctly() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let record = std::env::var("TCVM_RA_RECORD").ok();
     for seed in first..first + n {
         let (v, order, hot) = generate(seed);
         let out = match ctx.run(&v, &order, hot) {
             Ok(out) => out,
             Err(e) => panic!("seed {seed}: {e}"),
         };
-        if let Some(dir) = &record {
-            let rec = super::corpus::write(&v, &env, &order, hot, &out);
-            std::fs::write(format!("{dir}/seed-{seed:07}.ra"), rec).expect("writing a record");
-        }
         if let Err(e) = check(&v, env.c, &out) {
             panic!("seed {seed}: {e}\n{}", v.print(&env.c, &out, &order));
         }
     }
-}
-
-/// Every allocation recorded in `TCVM_RA_CORPUS` (`corpus`) comes out the
-/// same and passes the checker; then all of them are allocated
-/// `TCVM_RA_ROUNDS` times (default 0), timed. In a release build:
-/// `TCVM_RA_CORPUS=dir cargo test --release --lib recorded -- --ignored --nocapture`.
-#[test]
-#[ignore]
-fn recorded_allocations_stay_the_same() {
-    let dir = std::env::var("TCVM_RA_CORPUS").expect("TCVM_RA_CORPUS");
-    let rounds: u32 = std::env::var("TCVM_RA_ROUNDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let mut paths: Vec<_> = (std::fs::read_dir(&dir).expect("the corpus directory"))
-        .map(|e| e.expect("an entry").path())
-        .filter(|p| p.extension().is_some_and(|x| x == "ra"))
-        .collect();
-    paths.sort();
-    let cases: Vec<_> = (paths.iter())
-        .map(|p| {
-            let d = std::fs::read(p).expect("a record");
-            super::corpus::read(&d).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-        })
-        .collect();
-    // One allocator for all of them, as the JIT runs: its buffers carry over.
-    let mut ctx = Ctx::new(cases.first().expect("a non-empty corpus").env.clone());
-    let mut differ = 0;
-    for (p, c) in paths.iter().zip(&cases) {
-        assert!(c.env == *ctx.env(), "{}: other registers", p.display());
-        let out =
-            (ctx.run(&c.f, &c.order, c.hot)).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-        let same = out.num_spillslots == c.out.num_spillslots
-            && out.edits == c.out.edits
-            && out.edge_edits == c.out.edge_edits
-            && out.allocs == c.out.allocs
-            && out.sites == c.out.sites
-            && out.site_off == c.out.site_off;
-        if !same {
-            differ += 1;
-            if differ <= 5 {
-                eprintln!("{}: allocation differs", p.display());
-            }
-            if differ == 1 {
-                let abi = &c.env.c;
-                let (got, want) = (
-                    c.f.print(abi, &out, &c.order),
-                    c.f.print(abi, &c.out, &c.order),
-                );
-                eprintln!("-- got\n{got}\n-- recorded\n{want}");
-            }
-        }
-        if let Err(e) = check(&c.f, c.env.c, &out) {
-            panic!("{}: {e}", p.display());
-        }
-    }
-    let insts: usize = cases.iter().map(|c| c.f.num_insts()).sum();
-    if rounds > 0 {
-        let t = std::time::Instant::now();
-        for _ in 0..rounds {
-            for c in &cases {
-                std::hint::black_box(ctx.run(&c.f, &c.order, c.hot).expect("allocated once"));
-            }
-        }
-        let ns = t.elapsed().as_nanos() as f64 / rounds as f64;
-        eprintln!(
-            "{} allocations, {insts} instructions: {:.3} ms a round, {:.1} ns an instruction",
-            cases.len(),
-            ns / 1e6,
-            ns / insts as f64
-        );
-    }
-    assert_eq!(differ, 0, "{differ} of {} allocations differ", cases.len());
 }
 
 /// One block of `insts` and a return of `ret`, allocated with `env` and
@@ -996,24 +917,4 @@ fn reused_input_is_made_where_the_definition_is_wanted() {
     assert!(out.edits.is_empty(), "{}", v.print(&env().c, &out, &[0]));
     let made = out.inst_allocs(&v, Inst::new(0))[0];
     assert_eq!(made.as_reg(), Some(int(INTS[3])));
-}
-
-/// A recorded allocation reads back as the function it was made from: it
-/// allocates the same again.
-#[test]
-fn a_record_reads_back() {
-    let env = env();
-    let mut ctx = Ctx::new(env.clone());
-    for seed in 0..20 {
-        let (v, order, hot) = generate(seed);
-        let out = ctx.run(&v, &order, hot).expect("allocated");
-        let rec = super::corpus::write(&v, &env, &order, hot, &out);
-        let c = super::corpus::read(&rec).expect("a record");
-        assert!(c.env == env && c.order == order && c.hot == hot);
-        assert!(c.f.insts == v.insts && c.f.pool == v.pool && c.f.offs == v.offs);
-        let again = ctx.run(&c.f, &c.order, c.hot).expect("allocated");
-        assert!(
-            again.allocs == out.allocs && again.edits == out.edits && c.out.allocs == out.allocs
-        );
-    }
 }

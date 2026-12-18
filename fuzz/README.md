@@ -78,8 +78,8 @@ that binary: a hanging program costs one limit per configuration.
 
 Every program runs with the default thresholds (`default`), with everything compiled at its
 first count (`hot`), and in three configurations drawn at random. A configuration's name lists
-what it sets: `hc4,hl20,noinline,deopt,check,far,gc64` is `TCVM_JIT_HOT_CALL=4`,
-`TCVM_JIT_HOT_LOOP=20`, `TCVM_JIT_INLINE=0`, `TCVM_JIT_DEOPT_ALL=1`, `TCVM_JIT_CHECK=1`,
+what it sets: `hc4,hl20,noinline,check,far,gc64` is `TCVM_JIT_HOT_CALL=4`,
+`TCVM_JIT_HOT_LOOP=20`, `TCVM_JIT_INLINE=0`, `TCVM_JIT_CHECK=1`,
 `TCVM_JIT_FAR=1`, `TCVM_GC_STRESS=64`. Some programs also run as `off,gcN`: JIT off under GC
 stress.
 
@@ -134,7 +134,7 @@ tcvm-fuzz reduce 159 --what diverges --mode hc4,hl20,check
 tcvm-fuzz reduce 67 --what internal --mode hot --grep "used before any definition"
 tcvm-fuzz reduce 1041 --what crash --mode hot
 tcvm-fuzz reduce 2210 --what internal --mode dbg:hot
-tcvm-fuzz reduce 20131 --what crash --mode hc1,hl1,deopt --grep "stack overflow"
+tcvm-fuzz reduce 20131 --what crash --mode hc1,hl1 --grep "stack overflow"
 ```
 
 `crash` keeps a candidate while the configuration dies of a signal and JIT-off does not;
