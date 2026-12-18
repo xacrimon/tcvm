@@ -287,16 +287,6 @@ impl<'gc> Context<'gc> {
         }
     }
 
-    /// The metatable numbers share, usually none.
-    #[inline]
-    /// The word compiled code reads from the cell of strings' metatable.
-    #[cfg(jit)]
-    pub(crate) fn string_metatable_word(self) -> u64 {
-        let cell = self.state.type_metatable(crate::lua::ValueKind::String);
-        // SAFETY: the cell holds an `Option<Table>`, a pointer or null.
-        unsafe { (crate::dmm::Gc::as_ptr(cell) as *const u64).read() }
-    }
-
     /// The cell of the metatable values of `kind` share (not table or
     /// userdata).
     #[cfg(jit)]

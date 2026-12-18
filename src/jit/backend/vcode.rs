@@ -35,6 +35,10 @@ pub(crate) enum Constraint {
     /// Any register of its class.
     Any,
     /// The register of the use in slot `k`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "stage 6: two-operand forms on x86-64")
+    )]
     Tied(u8),
     Fixed(PReg),
 }
@@ -138,6 +142,7 @@ impl Row {
     }
 
     /// What a table must hold for the decoder to read it.
+    #[cfg(test)]
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         let n = self.regs();
         if self.slots[n..]
@@ -245,6 +250,13 @@ pub(crate) enum Remat {
     Float(u64),
     /// `src & imm` (a table's pointer from its value), from wherever `src`
     /// is; only where `src` is live.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "review R2: the allocator handles it, but no lowering emits it"
+        )
+    )]
     AndImm {
         src: u32,
         imm: u64,
@@ -440,22 +452,6 @@ impl VCode {
                 Operand::reg_fixed_use(v, p.uses[j - p.defs.len()])
             }
             List::Pinned(_) | List::None => bug!("operand {k} of {}", row.name),
-        }
-    }
-
-    /// The virtual registers `m` defines and uses, before it is pushed:
-    /// `f(v, def)` for each operand.
-    pub(crate) fn each_operand(&self, m: &MInst, mut f: impl FnMut(usize, bool)) {
-        let row = &self.rows[m.op as usize];
-        for (k, s) in row.slots.iter().enumerate() {
-            if let Slot::Reg { def, .. } = *s {
-                f(m.ops[k] as usize, def);
-            }
-        }
-        let (start, len) = list_of(row, m);
-        for j in 0..len as usize {
-            let def = j < m.n as usize && row.list != List::AnyLoc;
-            f(self.pool[start as usize + j] as usize, def);
         }
     }
 

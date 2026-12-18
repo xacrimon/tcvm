@@ -47,8 +47,6 @@ pub(crate) const OTHER_RESULT: Bits = 1 << 15;
 pub(crate) const MOVED: Bits = 1 << 16;
 
 #[cfg(jit)]
-pub(crate) const INT: Bits = SMALL | BIGINT;
-#[cfg(jit)]
 pub(crate) const KINDS: Bits = SMALL | BIGINT | FLOAT | STR | TAB | OTHER;
 
 /// The kind bit of `v`.

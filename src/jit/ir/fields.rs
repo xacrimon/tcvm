@@ -9,7 +9,6 @@ use super::types::{Rep, TypeSet};
 use crate::jit::layout;
 
 pub(crate) struct FieldInfo {
-    pub(crate) name: &'static str,
     pub(crate) off: i32,
     /// Bytes: a load of fewer than its representation's zero-extends.
     pub(crate) width: u8,
@@ -27,7 +26,6 @@ macro_rules! fields {
         pub(crate) enum Field { $($name),* }
 
         pub(crate) static FIELDS: [FieldInfo; [$(Field::$name),*].len()] = [$(FieldInfo {
-            name: stringify!($name),
             off: $off as i32,
             width: $width,
             rep: Rep::$rep,

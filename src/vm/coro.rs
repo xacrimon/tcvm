@@ -249,6 +249,10 @@ fn may_resume<'gc>(ts: &ThreadState<'gc>, co: Thread<'gc>, n: usize) -> bool {
 /// (`abi::coro_resume` and its siblings).
 #[cfg(jit)]
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 pub(crate) enum Switch {
     Resume,
     Wrap,
@@ -257,6 +261,10 @@ pub(crate) enum Switch {
 
 /// Which of the switching builtins `nc` is, by its fast entry.
 #[cfg(jit)]
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 pub(crate) fn switch_kind(nc: &NativeClosure<'_>) -> Option<Switch> {
     let e = handler_bits(nc.entry);
     [
@@ -274,6 +282,10 @@ pub(crate) fn switch_kind(nc: &NativeClosure<'_>) -> Option<Switch> {
 /// `shim`).
 #[cfg(jit)]
 #[inline(always)]
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 unsafe fn compiled_wait<'gc>(
     ts: &mut ThreadState<'gc>,
     (w, win, n): (*mut Value<'gc>, usize, usize),
@@ -303,6 +315,10 @@ unsafe fn compiled_wait<'gc>(
 /// header below it, and no reference to its state is live.
 #[cfg(jit)]
 #[inline(always)]
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 pub(crate) unsafe fn compiled_resume<'gc>(
     ctx: Context<'gc>,
     a: *mut ThreadState<'gc>,
@@ -374,6 +390,10 @@ pub(crate) unsafe fn compiled_resume<'gc>(
 /// As [`compiled_resume`].
 #[cfg(jit)]
 #[inline(always)]
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 pub(crate) unsafe fn compiled_yield<'gc>(
     ctx: Context<'gc>,
     b: *mut ThreadState<'gc>,

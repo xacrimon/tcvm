@@ -20,9 +20,6 @@ const PTR_MASK: u64 = (1 << 48) - 1;
 
 pub(crate) use crate::jit::backend::target::abi::spill_addr;
 
-/// A hash map with a fast, unkeyed hasher, for compile-time tables.
-pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::FixedState>;
-
 handler! {
     bind(insn, pc, base, rt, closure, thread, nret, values);
 
@@ -230,19 +227,6 @@ handler! {
             word = original_of(closure.proto, word);
         }
         pc = unsafe { resume.add(1) };
-        let h = rt.handler(word.opcode());
-        tail!(h, insn = Slot::insn(word), closure = Slot::closure(closure))
-    }
-
-    /// A failed entry guard (from the region's entry-fail stub, `insn` the
-    /// region, its frame popped and nothing else changed): note the entry's
-    /// kinds and run the original instruction.
-    slow fn jit_entry_fail {
-        let region: &Region<'gc> = unsafe { &*(insn.raw() as *const Region<'gc>) };
-        let closure: LuaFn<'gc> = unsafe { frame::closure(base) };
-        on_entry_fail(rt, closure, base, region);
-        let (site, word) = entry_word(closure, region, false);
-        pc = unsafe { site.add(1) };
         let h = rt.handler(word.opcode());
         tail!(h, insn = Slot::insn(word), closure = Slot::closure(closure))
     }
@@ -1114,56 +1098,6 @@ impl<'gc> Operands<'_, 'gc> {
             Operands::Frame(..) => None,
             Operands::Blame(b) => b.iter().find(|e| e.0 == r).map(|e| e.1),
         }
-    }
-}
-
-/// A failed entry guard: the kinds of every register the entry guards test
-/// into the entry's feedback, the entry instruction's operand kinds, and the
-/// count toward a recompile.
-fn on_entry_fail<'gc>(
-    ctx: Context<'gc>,
-    closure: LuaFn<'gc>,
-    base: *mut Value<'gc>,
-    region: &Region<'gc>,
-) {
-    record_site(
-        closure.proto,
-        region.entry_pc,
-        Operands::Frame(closure, base),
-        0,
-    );
-    if let Some(state) = closure.proto.jit.get() {
-        let mut st = state.borrow_mut(ctx.mutation());
-        let me = region as *const Region<'gc>;
-        if let Some(e) = st
-            .entries
-            .iter_mut()
-            .find(|e| e.region.is_some_and(|x| Gc::as_ptr(x) == me))
-        {
-            for &r in &region.entry_regs {
-                // SAFETY: an entry guard tests a live register of the frame.
-                let kind = crate::jit::ir::types::TypeSet::of(unsafe { *base.add(r as usize) });
-                match e.seen.iter_mut().find(|(x, _)| *x == r) {
-                    Some((_, s)) => *s |= kind,
-                    None => e.seen.push((r, kind)),
-                }
-            }
-        }
-    }
-    let n = region.entry_fails.get() + 1;
-    region.entry_fails.set(n);
-    stat(ctx, || "jit entry-fail".into());
-    let name = || crate::jit::compile::chunk_name(closure);
-    if n == 1 {
-        log(ctx, || {
-            format!("first entry fail {} pc{}", name(), region.entry_pc)
-        });
-    }
-    if n == region.exit_hot.get() && !region.retired.get() {
-        log(ctx, || {
-            format!("hot entry fail {} pc{}", name(), region.entry_pc)
-        });
-        request_recompile(ctx, closure, region, false);
     }
 }
 

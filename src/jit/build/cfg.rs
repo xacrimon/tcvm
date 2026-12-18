@@ -483,9 +483,6 @@ pub(crate) struct Cfg {
     pub(crate) written: RegSet,
     /// To-be-closed variables pending before each instruction, live there.
     pub(crate) tbc_in: Vec<RegSet>,
-    /// `TAILCALL`s of the function itself, jumps to its start (pc 1, past
-    /// `FUNC`) for a function region.
-    pub(crate) self_tails: Vec<u32>,
     pub(crate) loops: Vec<Loop>,
     /// The innermost loop of each block.
     pub(crate) loop_of: Vec<Option<usize>>,
@@ -529,15 +526,7 @@ impl Cfg {
         proto: &Prototype<'_>,
         code: Vec<Instruction>,
         entry_pc: u32,
-        self_tails: Vec<u32>,
     ) -> Result<Cfg, CfgError> {
-        let flow = |code: &[Instruction], pc: u32| {
-            if self_tails.contains(&pc) {
-                Flow::Jump(1)
-            } else {
-                flow(code, pc)
-            }
-        };
         let n = code.len();
         let nregs = proto.max_stack_size as usize;
         // Leaders.
@@ -798,7 +787,6 @@ impl Cfg {
             open_in,
             written: written(proto),
             tbc_in,
-            self_tails,
             loops,
             loop_of,
             never_ran,
@@ -855,7 +843,7 @@ mod tests {
         lua.enter(|ctx| {
             let chunk = ctx.load(src, Some("=c")).expect("loads");
             let proto = chunk.as_lua().expect("a Lua function").proto.prototypes[0];
-            let cfg = Cfg::build(&proto, proto.code.iter().collect(), 0, Vec::new());
+            let cfg = Cfg::build(&proto, proto.code.iter().collect(), 0);
             check(&proto, &cfg.expect("reducible"));
         });
     }

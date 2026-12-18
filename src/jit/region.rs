@@ -275,11 +275,6 @@ pub(crate) struct Region<'gc> {
     /// Raw words of snapshot constants (heap ones are in `pool` too).
     #[collect(require_static)]
     pub(crate) consts: Box<[u64]>,
-    /// The registers the prologue's entry guards test.
-    #[collect(require_static)]
-    pub(crate) entry_regs: Box<[u8]>,
-    #[collect(require_static)]
-    pub(crate) entry_fails: Cell<u32>,
     pub(crate) proto: Gc<'gc, Prototype<'gc>>,
     /// The prototypes of known callees (`KnownLua::index`), whose states
     /// repoint the code's direct calls of them.

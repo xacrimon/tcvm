@@ -58,7 +58,6 @@ struct Em<'a> {
     tail_stub: Label,
     /// Each lazy exit's patch point and exit (`MOp::LazyExit`).
     lazy: Vec<(Label, u32)>,
-    rt: u64,
 }
 
 fn gpr(p: PReg) -> Gpr {
@@ -86,12 +85,7 @@ pub(crate) struct Fast {
 
 /// `rt` is the runtime's address, which helpers take; `fast` asks for a
 /// fast entry.
-pub(crate) fn emit(
-    s: &Selected,
-    out: &Output,
-    rt: u64,
-    fast: Option<Fast>,
-) -> Result<Emitted, Bail> {
+pub(crate) fn emit(s: &Selected, out: &Output, fast: Option<Fast>) -> Result<Emitted, Bail> {
     if out.num_spillslots > MAX_SPILLS {
         return Err(Bail::TooLarge);
     }
@@ -109,7 +103,6 @@ pub(crate) fn emit(
         direct: Vec::new(),
         tail_stub: a.new_label(),
         lazy: Vec::new(),
-        rt,
         v: &s.vcode,
         out,
         a,

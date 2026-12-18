@@ -418,8 +418,6 @@ impl<'gc> Chunk<'gc> {
                 #[cfg(jit)]
                 jit_fast: std::cell::Cell::new(crate::env::function::no_fast_entry()),
                 closures: std::cell::Cell::new(0),
-                #[cfg(jit)]
-                ir_size: std::cell::Cell::new(0),
             },
         ))
     }

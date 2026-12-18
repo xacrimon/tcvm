@@ -623,12 +623,6 @@ impl SlotLoc {
         (self.0 & !Self::SPILLED) as usize
     }
 
-    /// The encoded word, for an IR payload.
-    #[cfg(jit)]
-    pub(crate) fn raw(self) -> u32 {
-        self.0
-    }
-
     /// The slot this is for tables of `shape`.
     pub(crate) fn slot(self, shape: Shape<'_>) -> u32 {
         let size = size_of::<Value>() as u32;
@@ -765,9 +759,6 @@ impl<'gc> TableState<'gc> {
     #[cfg(jit)]
     pub(crate) const SPILL_OFFSET: usize = core::mem::offset_of!(TableState<'static>, spill);
     #[cfg(jit)]
-    pub(crate) const SPILL_CAP_OFFSET: usize =
-        core::mem::offset_of!(TableState<'static>, spill_cap);
-    #[cfg(jit)]
     pub(crate) const ARRAY_OFFSET: usize = core::mem::offset_of!(TableState<'static>, array);
     /// The length hint, a `u32`.
     #[cfg(jit)]
@@ -785,14 +776,6 @@ impl<'gc> TableState<'gc> {
     pub(crate) const AUX_INTS_OFFSET: usize = Self::AUX_VALUE
         + core::mem::offset_of!(Aux<'static>, ints)
         + hash_part::Part::<'static, i64, GcAlloc<'static>>::ITEMS_OFFSET;
-    #[cfg(jit)]
-    pub(crate) const AUX_STRS_OFFSET: usize = Self::AUX_VALUE
-        + core::mem::offset_of!(Aux<'static>, strs)
-        + hash_part::Part::<'static, LuaString<'static>, GcAlloc<'static>>::ITEMS_OFFSET;
-    #[cfg(jit)]
-    pub(crate) const AUX_MISC_OFFSET: usize = Self::AUX_VALUE
-        + core::mem::offset_of!(Aux<'static>, misc)
-        + hash_part::Part::<'static, Value<'static>, GcAlloc<'static>>::ITEMS_OFFSET;
 
     #[inline]
     pub fn shape(&self) -> Shape<'gc> {

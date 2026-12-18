@@ -29,7 +29,7 @@ mod units;
 #[cfg(feature = "tcvm-dev")]
 pub(crate) mod verify;
 
-use ops::{Arg, Flags, Heaps, Op};
+use ops::{Arg, Heaps, Op};
 use types::{Fact, Rep};
 
 macro_rules! idx {
@@ -354,6 +354,7 @@ impl Graph {
     }
 
     /// The frame state an exiting instruction takes.
+    #[cfg(feature = "tcvm-dev")]
     pub(crate) fn frame_state(&self, i: &Inst) -> Val {
         let k = (i.op.info().args.iter())
             .position(|a| matches!(a, Arg::Fs | Arg::OptFs))
@@ -514,9 +515,5 @@ impl Graph {
             l = self.loops[l.idx()].parent;
         }
         outer.is_none()
-    }
-
-    pub(crate) fn is_terminator(&self, v: Val) -> bool {
-        self.op(v).has(Flags::TERMINATOR)
     }
 }

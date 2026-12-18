@@ -82,6 +82,10 @@ impl Cond {
 }
 
 /// Shift of a shifted-register operand.
+#[expect(
+    dead_code,
+    reason = "encodings the codegen audit may select; pruned after it"
+)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Shift {
     Lsl = 0,
@@ -101,6 +105,10 @@ pub(crate) enum Extend {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Label(pub(crate) u32);
 
+#[expect(
+    dead_code,
+    reason = "encodings the codegen audit may select; pruned after it"
+)]
 #[derive(Clone, Copy, Debug)]
 enum FixupKind {
     /// `b`, `bl`: 26-bit word offset.
@@ -155,6 +163,10 @@ fn f(g: Fpr) -> u32 {
     g.0 as u32
 }
 
+#[expect(
+    dead_code,
+    reason = "encodings the codegen audit may select; pruned after it"
+)]
 impl Asm {
     pub(crate) fn new() -> Self {
         Asm::default()

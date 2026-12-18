@@ -3,7 +3,6 @@
 //! is an opcode's whole convention: what each slot of its record holds, its
 //! list, what it clobbers, how control leaves it.
 
-use crate::jit::backend::aarch64::asm;
 use crate::jit::backend::reg::{PReg, RegClass};
 use crate::jit::backend::vcode::{Clobbers, Constraint, Flow, List, Pins, Row, Slot};
 use crate::jit::bug;
@@ -27,15 +26,6 @@ impl Sz {
             4 => Sz::W,
             8 => Sz::X,
             _ => bug!("a size of {sz} bytes"),
-        }
-    }
-
-    /// An integer operation's width.
-    pub(crate) fn asm(self) -> asm::Sz {
-        match self {
-            Sz::W => asm::Sz::W,
-            Sz::X => asm::Sz::X,
-            Sz::B | Sz::H => bug!("an operation on less than 32 bits"),
         }
     }
 

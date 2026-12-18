@@ -1,7 +1,7 @@
 //! Registers of a region, the allocator's machine environment, the register
 //! image order, and `exit_common`.
 
-use crate::jit::backend::aarch64::asm::{Fpr, Gpr};
+use crate::jit::backend::aarch64::asm::Gpr;
 use crate::jit::backend::reg::{PReg, PRegSet, RegClass};
 
 /// A compiled frame's spill slots, from its frame pointer: past the frame
@@ -29,25 +29,21 @@ pub(crate) const IMAGE_SPILLS: usize = 64;
 /// Pinned for a region's whole body.
 pub(crate) const BASE: Gpr = Gpr(22);
 pub(crate) const THREAD: Gpr = Gpr(25);
-/// The handler ABI's runtime and closure: allocatable in a region, set where
-/// code goes on into a handler or a stub that reads them. The runtime is a
-/// constant of the region; a level's record keeps it (`abi::jit_level`), where
-/// stubs without it find it (`RT_OF_LEVEL`).
-pub(crate) const RT: Gpr = Gpr(23);
-pub(crate) const CLOSURE: Gpr = Gpr(24);
+// The handler ABI's runtime (x23) and closure (x24) are allocatable in a
+// region, set where code goes on into a handler or a stub that reads them. The
+// runtime is a constant of the region; a level's record keeps it
+// (`abi::jit_level`), where stubs without it find it (`RT_OF_LEVEL`).
 /// Where a level's record keeps the runtime (its x23), from the record.
 pub(crate) const RT_OF_LEVEL: usize = crate::vm::stack::rec::X + 8;
 const PTR_MASK: u64 = (1 << 48) - 1;
 // `direct_miss` makes a function value with one `movz`.
 const _: () = assert!(crate::env::value::FUNCTION_BITS & PTR_MASK == 0);
-/// The handler slots loaded at every tail-out.
+/// The handler slots loaded at every tail-out: this and the pc in x21.
 pub(crate) const INSN: Gpr = Gpr(20);
-pub(crate) const PC: Gpr = Gpr(21);
 /// Scratch inside one instruction; never allocated. Only x16 needs to be:
 /// freeing x17 and d31 means moving the allocator's cycle breaking to it.
 pub(crate) const X16: Gpr = Gpr(16);
 pub(crate) const X17: Gpr = Gpr(17);
-pub(crate) const D31: Fpr = Fpr(31);
 
 /// Allocatable integer registers, caller-saved first; the argument registers
 /// last among those, from the top: calls and helpers fix them, so a value
@@ -874,18 +870,30 @@ macro_rules! coro_stub {
 
 coro_stub!(
     /// `coroutine.resume`.
+    #[allow(
+        dead_code,
+        reason = "step 6: the coroutine switch call, whose convention is open"
+    )]
     coro_resume,
     crate::jit::helpers::jit_resume_switch,
     crate::jit::helpers::jit_resume_landed
 );
 coro_stub!(
     /// A `coroutine.wrap` function.
+    #[allow(
+        dead_code,
+        reason = "step 6: the coroutine switch call, whose convention is open"
+    )]
     coro_wrap,
     crate::jit::helpers::jit_wrap_switch,
     crate::jit::helpers::jit_coro_landed
 );
 coro_stub!(
     /// `coroutine.yield`.
+    #[allow(
+        dead_code,
+        reason = "step 6: the coroutine switch call, whose convention is open"
+    )]
     coro_yield,
     crate::jit::helpers::jit_yield_switch,
     crate::jit::helpers::jit_coro_landed

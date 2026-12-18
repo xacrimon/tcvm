@@ -21,7 +21,7 @@ use crate::jit::ir::fields::Field;
 use crate::jit::ir::ops::{Cc, ExitTag, Helper, Op};
 use crate::jit::ir::sites::{ASSUMED, Case, FieldSite, Form, Found, ShapeRec, SlotType, Walk};
 use crate::jit::ir::types::{Fact, Rep, TypeSet};
-use crate::jit::ir::{BlockFlags, Val, Want};
+use crate::jit::ir::{Val, Want};
 
 /// The most `__index` levels a compile walks: a deeper chain, or a cycle,
 /// takes the helper.

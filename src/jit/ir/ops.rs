@@ -57,23 +57,6 @@ impl Cc {
         }
     }
 
-    /// The comparison true where this one is false: of integers only, as a
-    /// NaN fails both of a float pair.
-    pub(crate) fn not(self) -> Cc {
-        match self {
-            Cc::Eq => Cc::Ne,
-            Cc::Ne => Cc::Eq,
-            Cc::Lt => Cc::Ge,
-            Cc::Le => Cc::Gt,
-            Cc::Gt => Cc::Le,
-            Cc::Ge => Cc::Lt,
-            Cc::Lo => Cc::Hs,
-            Cc::Ls => Cc::Hi,
-            Cc::Hi => Cc::Ls,
-            Cc::Hs => Cc::Lo,
-        }
-    }
-
     /// Of 64-bit operands; 32-bit ones come sign-extended for the signed
     /// kinds and zero-extended for the unsigned.
     pub(crate) fn eval_i(self, a: i64, b: i64) -> bool {
@@ -199,22 +182,6 @@ impl ExitTag {
         ExitTag::ALL[bits as usize]
     }
 
-    /// Whether an exit's feedback reads its site's operands (their kinds, a
-    /// receiver's shape, a callee), which a moved exit's blame carries. The
-    /// others' operands were guarded already or tell nothing.
-    pub(crate) fn blames_operands(self) -> bool {
-        matches!(
-            self,
-            ExitTag::Type
-                | ExitTag::Shape
-                | ExitTag::Const
-                | ExitTag::Mm
-                | ExitTag::NeverRan
-                | ExitTag::Arg
-                | ExitTag::ArgCmp
-        )
-    }
-
     pub(crate) fn widenable(self) -> bool {
         matches!(
             self,
@@ -244,12 +211,6 @@ pub(crate) enum ExitKind {
 /// the table it was read from.
 pub(crate) const BLAME_TESTED: u8 = 255;
 pub(crate) const BLAME_TABLE: u8 = 254;
-
-/// Parts of a table's hash a no-keys test covers: integer keys,
-/// dictionary-mode string keys, other keys.
-pub(crate) const HASH_INTS: u8 = 1;
-pub(crate) const HASH_STRS: u8 = 2;
-pub(crate) const HASH_MISC: u8 = 4;
 
 /// What a `Val` helper returns when the interpreter must run the
 /// instruction: the negative quiet NaN, which no `Value` is (floats are
@@ -475,6 +436,13 @@ pub(crate) enum Mem {
 }
 
 pub(crate) struct OpInfo {
+    #[cfg_attr(
+        not(feature = "tcvm-dev"),
+        expect(
+            dead_code,
+            reason = "dumps only; review A: names in the release binary"
+        )
+    )]
     pub(crate) name: &'static str,
     pub(crate) dialect: Dialect,
     pub(crate) aux: Aux,
@@ -822,6 +790,13 @@ pub(crate) enum Ctx {
 /// immediate where its call has one, then the operands, each in the next
 /// argument register of its class.
 pub(crate) struct HelperInfo {
+    #[cfg_attr(
+        not(feature = "tcvm-dev"),
+        expect(
+            dead_code,
+            reason = "dumps only; review A: names in the release binary"
+        )
+    )]
     pub(crate) name: &'static str,
     pub(crate) ctx: &'static [Ctx],
     /// Whether an immediate follows the context values.
@@ -830,6 +805,10 @@ pub(crate) struct HelperInfo {
     pub(crate) ret: Rep,
     /// What a boxed result is known to be: every type where nothing.
     pub(crate) fact: TypeSet,
+    #[expect(
+        dead_code,
+        reason = "no pass reads a helper's read set yet; review unit A decides"
+    )]
     pub(crate) reads: Heaps,
     pub(crate) writes: Heaps,
     pub(crate) flags: Flags,

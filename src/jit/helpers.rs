@@ -214,34 +214,6 @@ pub(crate) extern "C" fn jit_len(rt: *const State<'static>, v: u64) -> u64 {
     Value::integer(ctx.mutation(), n as i64).to_raw()
 }
 
-/// The integer string `v` converts to as `luaL_checkinteger` takes it ("3",
-/// "3.0"; not "3.5"), stored at `out`; 0 when it has none. Called through a
-/// trampoline (`ToPos`).
-pub(crate) extern "C" fn jit_str_to_i64(v: u64, out: *mut i64) -> u64 {
-    let v = unsafe { Value::from_raw(v) };
-    let n = v
-        .get_string()
-        .and_then(|s| crate::builtin::util::str_to_number(s.as_bytes()))
-        .and_then(|n| n.to_integer());
-    match n {
-        Some(n) => {
-            unsafe { out.write(n) };
-            1
-        }
-        None => 0,
-    }
-}
-
-/// The f64 of string `v` as Lua converts a numeric argument (`tonumber`'s
-/// rules), as bits; `HELPER_FAIL_VAL` (a NaN, which no conversion makes)
-/// when it is no number. Called through a trampoline (`ToF64`).
-pub(crate) extern "C" fn jit_str_to_f64(v: u64) -> u64 {
-    let v = unsafe { Value::from_raw(v) };
-    v.get_string()
-        .and_then(|s| crate::builtin::util::str_to_number(s.as_bytes()))
-        .map_or(HELPER_FAIL_VAL, |n| n.to_float().to_bits())
-}
-
 /// `a .. b` of strings and numbers, as `op_concat` builds it; fails past `MAX_LEN` too,
 /// for the interpreter to raise.
 pub(crate) extern "C" fn jit_concat(rt: *const State<'static>, a: u64, b: u64) -> u64 {
@@ -690,6 +662,10 @@ pub(crate) struct NativeRet {
 /// switches threads here and goes on as `drive` would while what comes back is
 /// a plain return. A panic in the native unwinds through it into the compiled
 /// caller (`unwind::Fde`).
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 pub(crate) unsafe extern "C-unwind" fn jit_call_native(
     rt: *const State<'static>,
     w: *mut Value<'static>,
@@ -848,6 +824,10 @@ fn shim_drive<'gc>(
 
 /// `NativeRet::n` from the coroutine switches for a switch to the thread in
 /// `first`.
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 pub(crate) const SWITCH: u64 = u64::MAX - 1;
 
 macro_rules! coro_switch {
@@ -876,17 +856,29 @@ coro_switch!(
     /// `coroutine.resume` from compiled code (`abi::coro_resume`), with
     /// `jit_call_native`'s arguments: the thread to switch to, or what the
     /// builtin's own path came to.
+    #[expect(
+        dead_code,
+        reason = "step 6: the coroutine switch call, whose convention is open"
+    )]
     jit_resume_switch,
     |ctx, a, w, n, nc| crate::vm::coro::compiled_resume(ctx, a, w, n, nc, false)
 );
 coro_switch!(
     /// A `coroutine.wrap` function from compiled code; see
     /// `jit_resume_switch`.
+    #[expect(
+        dead_code,
+        reason = "step 6: the coroutine switch call, whose convention is open"
+    )]
     jit_wrap_switch,
     |ctx, a, w, n, nc| crate::vm::coro::compiled_resume(ctx, a, w, n, nc, true)
 );
 coro_switch!(
     /// `coroutine.yield` from compiled code; see `jit_resume_switch`.
+    #[expect(
+        dead_code,
+        reason = "step 6: the coroutine switch call, whose convention is open"
+    )]
     jit_yield_switch,
     |ctx, a, w, n, nc| crate::vm::coro::compiled_yield(ctx, a, w, n, nc)
 );
@@ -894,6 +886,10 @@ coro_switch!(
 /// Whether the waiting frame at `top_base` takes what came back as it is:
 /// no error, the values fit, no stack to hand back, no collection owed.
 #[inline(always)]
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 fn lands_plain(ctx: Context<'_>, t: &ThreadState<'_>) -> bool {
     // SAFETY: a peek at the cell, which nothing else holds.
     let dead = unsafe { (*ctx.runtime().dead.as_ptr()).is_some() };
@@ -902,6 +898,10 @@ fn lands_plain(ctx: Context<'_>, t: &ThreadState<'_>) -> bool {
 
 /// Where `abi::coro_yield` and `abi::coro_wrap` land when switched back
 /// to: the values at the waiting window, `top_base .. top`.
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 pub(crate) unsafe extern "C-unwind" fn jit_coro_landed(rt: *const State<'static>) -> NativeRet {
     let ctx = unsafe { Context::from_state(rt) };
     let t = unsafe { &*ctx.thread_ptr() };
@@ -923,6 +923,10 @@ pub(crate) unsafe extern "C-unwind" fn jit_coro_landed(rt: *const State<'static>
 
 /// Where `abi::coro_resume` lands: `true` goes in the slot of the thread
 /// argument, below the values.
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 pub(crate) unsafe extern "C-unwind" fn jit_resume_landed(rt: *const State<'static>) -> NativeRet {
     let ctx = unsafe { Context::from_state(rt) };
     let t = unsafe { &mut *ctx.thread_ptr() };
@@ -942,6 +946,10 @@ pub(crate) unsafe extern "C-unwind" fn jit_resume_landed(rt: *const State<'stati
 /// work, as `jit_call_native` does after a switch.
 #[cold]
 #[inline(never)]
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 unsafe extern "C-unwind" fn jit_landed_slow(rt: *const State<'static>) -> NativeRet {
     let ctx = unsafe { Context::from_state(rt) };
     crate::vm::stack::release_dead(ctx);
@@ -964,6 +972,10 @@ pub(crate) extern "C" fn jit_box_i64(rt: *const State<'static>, v: i64) -> u64 {
 
 /// Land a call's `nret` results at `values` into `R[a..]`: `c - 1` of them,
 /// or all with `top` set for MULTRET (`c == 0`).
+#[expect(
+    dead_code,
+    reason = "step 6: the coroutine switch call, whose convention is open"
+)]
 pub(crate) extern "C" fn jit_land(
     thread: *mut ThreadState<'static>,
     base: *mut Value<'static>,

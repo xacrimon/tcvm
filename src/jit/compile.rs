@@ -103,54 +103,6 @@ pub(crate) fn resolve_original(
         .expect("a JIT word without its entry")
 }
 
-/// The `TAILCALL`s of a function region whose call sites saw only its own
-/// prototype's closures, which become jumps to its start, the callee guarded to
-/// be the frame's: not for a vararg function, nor one whose closures capture
-/// its registers (the frame's open upvalues would have to close first).
-pub(crate) fn self_tail_calls(
-    closure: LuaFn<'_>,
-    code: &[crate::instruction::Instruction],
-) -> Vec<u32> {
-    use crate::env::feedback::slot_proto;
-    let proto = closure.proto;
-    if proto.is_vararg
-        || crate::jit::build::cfg::captured(&proto)
-            .iter()
-            .next()
-            .is_some()
-    {
-        return Vec::new();
-    }
-    let me = crate::env::value::Value::function(closure.function()).to_raw();
-    (0..code.len() as u32)
-        .filter(|&t| {
-            let i = code[t as usize];
-            // Up to `top` only after a call setting it.
-            let after_call = t > 0 && {
-                let p = code[t as usize - 1];
-                p.c() == 0
-                    && matches!(
-                        p.op().unquickened(),
-                        crate::instruction::Op::CALL
-                            | crate::instruction::Op::CALL_R0
-                            | crate::instruction::Op::CALL_R1
-                            | crate::instruction::Op::CALLS
-                            | crate::instruction::Op::CALLS_R0
-                            | crate::instruction::Op::CALLS_R1
-                    )
-            };
-            if i.op() != crate::instruction::Op::TAILCALL
-                || (i.b() == 0 && !after_call)
-                || proto.feedback.bits(t as usize) & crate::jit::feedback::CONST_MISS != 0
-            {
-                return false;
-            }
-            let w = proto.feedback.callee(t as usize).map_or(0, |c| c.get());
-            w == me || slot_proto(w).is_some_and(|p| crate::dmm::Gc::ptr_eq(p, proto))
-        })
-        .collect()
-}
-
 /// Point each counted back edge that jumps past a `LOOP` at it, as the CFG
 /// takes the `LOOP` for the loop's header; an entry there pointed its own
 /// already (`Entry::back_edges`).
@@ -319,7 +271,7 @@ fn compile_once<'gc>(
         .map(|i| resolve_original(&closure.proto, i))
         .collect();
     canonical_back_edges(&closure.proto, &mut code);
-    let cfg = Cfg::build(&closure.proto, code, pc, Vec::new())?;
+    let cfg = Cfg::build(&closure.proto, code, pc)?;
     mark!(5);
     let scratch = &mut *ctx.jit().scratch.borrow_mut();
     let high = &mut scratch.high;
@@ -436,7 +388,7 @@ fn compile_once<'gc>(
             window: slots.max(window),
             params: closure.proto.num_params as u32,
         });
-    let mut em = target::emit::emit(sel, out, crate::jit::layout::rt_word(ctx) as u64, fast)?;
+    let mut em = target::emit::emit(sel, out, fast)?;
     let alloc = ctx.jit().code_alloc();
     let mut block = alloc.reserve(em.asm.max_len())?;
     let start = block.rx();
@@ -564,8 +516,6 @@ fn compile_once<'gc>(
             fired: Box::new([]),
             snaps: snaps.into_boxed_slice(),
             consts: consts.into_boxed_slice(),
-            entry_regs: Box::new([]),
-            entry_fails: std::cell::Cell::new(0),
             proto: closure.proto,
             protos: protos.into_boxed_slice(),
             site_protos: Box::new([]),

@@ -143,8 +143,6 @@ struct Range {
     base: usize,
     used: Vec<u64>,
     slots: usize,
-    #[cfg(test)]
-    near: bool,
     /// Islands of targets out of reach: (target, island).
     islands: Vec<(usize, usize)>,
     /// The slot islands are written in: executable and writable alias, next
@@ -186,8 +184,6 @@ impl Range {
             base,
             used: vec![0; slots.div_ceil(64)],
             slots,
-            #[cfg(test)]
-            near: crate::jit::backend::code::in_reach(base, size),
             islands: Vec::new(),
             island_slot: None,
         })
@@ -241,12 +237,6 @@ impl Range {
         self.islands.push((target, at_rx));
         Some(at_rx)
     }
-}
-
-/// Whether the code range is near the text, and its islands (tests).
-#[cfg(test)]
-pub(crate) fn range_state() -> Option<(bool, usize)> {
-    range().as_ref().map(|r| (r.near, r.islands.len()))
 }
 
 /// Where a direct branch at `from`, code in the range, goes for `target`: the
@@ -314,14 +304,6 @@ impl CodeBlock {
             self.len(),
             frame,
         ));
-    }
-
-    /// Point the direct branch or call at byte `off` at `target` (or its
-    /// island) and publish it.
-    pub(crate) fn repoint_branch(&self, off: usize, target: usize) {
-        let at = self.rx() as usize + off;
-        let target = branch_target(at, target).expect("a branch target out of reach");
-        self.patch(off, |b| tcode::retarget(b, at, target));
     }
 
     /// Overwrite the branch at byte `off` with a call of `target` (or its
@@ -400,11 +382,6 @@ impl CodeAllocator {
                 max_segments: usize::MAX,
             }),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn limit_segments(&self, n: usize) {
-        self.inner.borrow_mut().max_segments = n;
     }
 
     /// Room for `len` bytes, uninitialized.

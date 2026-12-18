@@ -1,6 +1,13 @@
 //! Allocations recorded from real compiles (`TCVM_JIT_RA_CAPTURE=dir`, one
 //! file per compile) and replayed by `ra::tests`: an allocator change meant
 //! to keep every allocation is checked against them, and timed on them.
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the writer is not wired into the new compiler: open with the user"
+    )
+)]
 
 use super::{Edit, Env, Output};
 use crate::jit::backend::reg::Allocation;

@@ -907,13 +907,6 @@ impl<'gc> Builder<'_, 'gc> {
         }
     }
 
-    /// A helper's result, or an exit where it failed: the interpreter runs
-    /// the instruction, which the helper left untouched.
-    fn helped(&mut self, h: Helper, imm: u32, args: &[Val]) -> Val {
-        let state = self.state();
-        self.e.helped(h, imm, args, state)
-    }
-
     // --- blocks -----------------------------------------------------------
 
     /// The graph block an edge from the block being emitted to bytecode

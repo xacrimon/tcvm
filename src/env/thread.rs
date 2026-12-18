@@ -712,6 +712,10 @@ impl<'gc> Thread<'gc> {
     /// As [`Thread::state_mut`].
     #[cfg(jit)]
     #[inline(always)]
+    #[expect(
+        dead_code,
+        reason = "step 6: the coroutine switch call, whose convention is open"
+    )]
     pub(crate) unsafe fn state_mut_if_gray(self) -> Option<&'gc mut ThreadState<'gc>> {
         if !Gc::is_gray(self.0) {
             return None;

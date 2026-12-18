@@ -716,13 +716,6 @@ impl<'gc> MtCache<'gc> {
     #[cfg(jit)]
     pub(crate) const INDEX_OFFSET: usize = Gc::<'static, MtCacheData<'static>>::VALUE_OFFSET
         + core::mem::offset_of!(MtCacheData<'static>, index);
-    /// The box of the other metamethods (`rest`), null before the first.
-    #[cfg(jit)]
-    pub(crate) const REST_OFFSET: usize = Gc::<'static, MtCacheData<'static>>::VALUE_OFFSET
-        + core::mem::offset_of!(MtCacheData<'static>, rest);
-    /// The metamethod of bit index `i` at `8 * i` past this, from `rest`.
-    #[cfg(jit)]
-    pub(crate) const REST_VALUES_OFFSET: usize = Gc::<'static, MmValues<'static>>::VALUE_OFFSET;
 
     /// The class's box address, what a shape holds.
     #[cfg(jit)]
@@ -1076,25 +1069,6 @@ impl<'gc> Shape<'gc> {
     #[cfg(jit)]
     pub(crate) const MT_CACHE_OFFSET: usize = Gc::<'static, ShapeData<'static>>::VALUE_OFFSET
         + core::mem::offset_of!(ShapeData<'static>, mt_cache);
-    /// The slot count (`u32`), inline slot count (`u8`), metatable slot
-    /// (`u32`) and the box of the keys from a shape's box.
-    #[cfg(jit)]
-    pub(crate) const SLOT_COUNT_OFFSET: usize = Gc::<'static, ShapeData<'static>>::VALUE_OFFSET
-        + core::mem::offset_of!(ShapeData<'static>, slot_count);
-    #[cfg(jit)]
-    pub(crate) const INLINE_CAP_OFFSET: usize = Gc::<'static, ShapeData<'static>>::VALUE_OFFSET
-        + core::mem::offset_of!(ShapeData<'static>, inline_cap);
-    #[cfg(jit)]
-    pub(crate) const MT_SLOT_OFFSET: usize = Gc::<'static, ShapeData<'static>>::VALUE_OFFSET
-        + core::mem::offset_of!(ShapeData<'static>, mt_slot);
-    #[cfg(jit)]
-    pub(crate) const KEYS_OFFSET: usize = Gc::<'static, ShapeData<'static>>::VALUE_OFFSET
-        + core::mem::offset_of!(ShapeData<'static>, keys);
-    /// The keys' array (string boxes) from the keys' box: the first word of
-    /// the slice box (a layout test checks it).
-    #[cfg(jit)]
-    pub(crate) const KEYS_SLOTS_OFFSET: usize =
-        Gc::<'static, Keys<'static>>::VALUE_OFFSET + core::mem::offset_of!(Keys<'static>, slots);
 
     /// The shape's box address, what a table's `shape` field holds.
     #[cfg(jit)]

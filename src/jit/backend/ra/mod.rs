@@ -425,13 +425,13 @@ impl Ctx {
         }))
     }
 
-    #[cfg(feature = "tcvm-dev")]
+    /// Allocate `f`'s registers, its blocks taken in `order`: the first
+    /// `hot` of them hot, the rest (exits, cold arms) after them all.
+    #[cfg(test)]
     pub(crate) fn env(&self) -> &Env {
         &self.0.ra.env
     }
 
-    /// Allocate `f`'s registers, its blocks taken in `order`: the first
-    /// `hot` of them hot, the rest (exits, cold arms) after them all.
     pub(crate) fn run(&mut self, f: &VCode, order: &[u32], hot: usize) -> Result<Output, String> {
         let Parts {
             ra,

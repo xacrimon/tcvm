@@ -7,7 +7,7 @@
 //! rule; the rest is a rewrite.
 
 use super::arith::{self, BIG, FLOAT, SMALL, STR, Side, Site};
-use super::emit::{Emitter, Join};
+use super::emit::Emitter;
 use super::fields::Field;
 use super::ops::{Cc, ExitTag, Heaps, Op};
 use super::types::{Rep, TypeSet};

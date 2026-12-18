@@ -5,7 +5,7 @@
 
 use super::{Direct, Em};
 use crate::jit::backend::aarch64::abi::{self, BASE, THREAD};
-use crate::jit::backend::aarch64::asm::{self, Cond, Extend, FP, Gpr, LR, Label, SP};
+use crate::jit::backend::aarch64::asm::{self, Cond, Extend, FP, LR, Label, SP};
 use crate::jit::backend::aarch64::inst::{MOp, Sz};
 use crate::jit::bug;
 use crate::jit::ir::ops::Helper;

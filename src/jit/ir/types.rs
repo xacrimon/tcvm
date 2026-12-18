@@ -20,6 +20,7 @@ pub(crate) enum Rep {
 }
 
 impl Rep {
+    #[cfg(feature = "tcvm-dev")]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Rep::None => "none",
@@ -194,7 +195,6 @@ pub(crate) struct Fact {
 
 impl Fact {
     pub(crate) const ANY: Fact = Fact::of(TypeSet::ANY);
-    pub(crate) const NONE: Fact = Fact::of(TypeSet::empty());
 
     pub(crate) const fn of(set: TypeSet) -> Fact {
         Fact {
