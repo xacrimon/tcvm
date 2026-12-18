@@ -72,6 +72,7 @@ impl From<CfgError> for Bail {
     fn from(e: CfgError) -> Self {
         match e {
             CfgError::Irreducible => Bail::Unsupported("irreducible control flow"),
+            CfgError::MixedClose => Bail::Unsupported("a variable to close on one path only"),
         }
     }
 }

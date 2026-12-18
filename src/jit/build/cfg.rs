@@ -133,6 +133,46 @@ fn open_in(proto: &Prototype<'_>, code: &[Instruction], blocks: &[BcBlock]) -> V
     open
 }
 
+/// The to-be-closed variables pending before each instruction: from a `TBC`
+/// (or a `TFORPREP`, whose closing value is one where it is not false) to
+/// the `CLOSE` of it. `None` where one is pending on one path into a join
+/// and not on another, which no test of its value tells apart: scopes nest,
+/// so the compiler makes no such code.
+fn tbc_in(code: &[Instruction], blocks: &[BcBlock]) -> Option<Vec<RegSet>> {
+    let mut pending = vec![RegSet::EMPTY; code.len()];
+    if !(code.iter()).any(|i| matches!(i.op(), Op::TBC | Op::TFORPREP)) {
+        return Some(pending);
+    }
+    let mut reached = vec![false; blocks.len()];
+    reached[0] = true;
+    let mut work = vec![0u32];
+    while let Some(b) = work.pop() {
+        let block = &blocks[b as usize];
+        let mut cur = pending[block.start as usize];
+        for pc in block.start as usize..block.end as usize {
+            pending[pc] = cur;
+            let i = code[pc];
+            match i.op() {
+                Op::TBC => cur.insert(i.a() as usize),
+                Op::TFORPREP => cur.insert(i.a() as usize + 2),
+                Op::CLOSE => cur.truncate(i.a() as usize),
+                _ => {}
+            }
+        }
+        for &s in &block.succs {
+            let at = &mut pending[blocks[s as usize].start as usize];
+            if !reached[s as usize] {
+                reached[s as usize] = true;
+                *at = cur;
+                work.push(s);
+            } else if *at != cur {
+                return None;
+            }
+        }
+    }
+    Some(pending)
+}
+
 /// The upvalues of `proto` it or a closure made in it assigns. Sound while
 /// `SETUPVAL` is a cell's only writer but the frame it is open on (no
 /// `debug.setupvalue`, `upvaluejoin` or `setlocal`).
@@ -441,6 +481,8 @@ pub(crate) struct Cfg {
     pub(crate) open_in: Vec<RegSet>,
     /// Registers closures assign, so that a call may change them.
     pub(crate) written: RegSet,
+    /// To-be-closed variables pending before each instruction, live there.
+    pub(crate) tbc_in: Vec<RegSet>,
     /// `TAILCALL`s of the function itself, jumps to its start (pc 1, past
     /// `FUNC`) for a function region.
     pub(crate) self_tails: Vec<u32>,
@@ -454,6 +496,8 @@ pub(crate) struct Cfg {
 #[derive(Debug)]
 pub(crate) enum CfgError {
     Irreducible,
+    /// A to-be-closed variable pending on some paths into a join only.
+    MixedClose,
 }
 
 /// Whether the site at `pc` left a record of running, or `None` when it is not
@@ -555,8 +599,10 @@ impl Cfg {
         }
 
         // Liveness over the whole function. An open register is used
-        // everywhere: it must have a value at every join on the way.
+        // everywhere: it must have a value at every join on the way. So is
+        // a pending to-be-closed variable, which the end of its scope reads.
         let open_in = open_in(proto, &code, &blocks);
+        let tbc_in = tbc_in(&code, &blocks).ok_or(CfgError::MixedClose)?;
         let nb = blocks.len();
         let uds: Vec<UseDef> = code.iter().map(|&i| use_def(proto, i, nregs)).collect();
         let mut live_in_b = vec![RegSet::EMPTY; nb];
@@ -573,6 +619,7 @@ impl Cfg {
                     cur.minus(&ud.defs);
                     cur.union(&ud.uses);
                     cur.union(&open_in[pc as usize]);
+                    cur.union(&tbc_in[pc as usize]);
                 }
                 if cur != live_in_b[b] {
                     live_in_b[b] = cur;
@@ -591,6 +638,7 @@ impl Cfg {
                 cur.minus(&ud.defs);
                 cur.union(&ud.uses);
                 cur.union(&open_in[pc as usize]);
+                cur.union(&tbc_in[pc as usize]);
                 live_in[pc as usize] = cur;
             }
         }
@@ -749,6 +797,7 @@ impl Cfg {
             live_in,
             open_in,
             written: written(proto),
+            tbc_in,
             self_tails,
             loops,
             loop_of,
@@ -825,6 +874,55 @@ mod tests {
         assert_eq!(all, RegSet([u64::MAX, 0, 0, 0]));
         all.truncate(0);
         assert_eq!(all, RegSet::EMPTY);
+    }
+
+    /// A to-be-closed variable is pending, and live, from its `TBC` to the
+    /// `CLOSE` of its scope, on every path: through a `break`, a `goto`
+    /// back over its declaration and a `repeat`'s condition. A generic
+    /// `for`'s closing value is one from `TFORPREP` on.
+    #[test]
+    fn pending_from_tbc_to_close() {
+        let src = "local function f(g, n)
+              local a <close> = g()
+              for i = 1, n do
+                local b <close> = g(i)
+                if i == 3 then break end
+                g(b)
+              end
+              repeat
+                local c <close> = g()
+                ::again::
+                local d <close> = g(c)
+                if g(d) then goto again end
+              until g(c, d)
+              for k in g() do g(k) end
+              return n
+            end";
+        analyse(src, |_, cfg| {
+            let pending = |pc: usize| cfg.tbc_in[pc].iter().collect::<Vec<_>>();
+            let tbc = |nth: usize| at(cfg, Op::TBC, nth);
+            let reg = |nth: usize| cfg.code[tbc(nth)].a() as usize;
+            let (a, b, c, d) = (reg(0), reg(1), reg(2), reg(3));
+            assert_eq!(pending(tbc(0)), []);
+            assert_eq!(pending(tbc(0) + 1), [a]);
+            assert_eq!(pending(tbc(1) + 1), [a, b]);
+            assert_eq!(pending(tbc(2)), [a]);
+            assert_eq!(pending(tbc(3)), [a, c]);
+            assert_eq!(pending(tbc(3) + 1), [a, c, d]);
+            let prep = at(cfg, Op::TFORPREP, 0);
+            let closing = cfg.code[prep].a() as usize + 2;
+            assert_eq!(pending(prep), [a]);
+            assert_eq!(pending(at(cfg, Op::TFORCALL, 0)), [a, closing]);
+            let ret = at(cfg, Op::RETURN, 0);
+            assert_eq!(pending(ret), [a]);
+            assert!(cfg.live_in[ret].contains(a));
+            // Every `CLOSE` ends a scope that is pending there.
+            for pc in (0..cfg.code.len()).filter(|&pc| cfg.code[pc].op() == Op::CLOSE) {
+                let from = cfg.code[pc].a() as usize;
+                assert!(pending(pc).iter().any(|&r| r >= from), "CLOSE at {pc}");
+                assert!(pending(pc + 1).iter().all(|&r| r < from), "after {pc}");
+            }
+        });
     }
 
     /// A register is open from the closure to the close of its scope.

@@ -312,8 +312,8 @@ impl<'gc> ThreadState<'gc> {
     /// theirs. Its other registers below the callee's header slot are dead
     /// until written, and may hold what an earlier frame left there: they are
     /// cleared, as the slots above the live region are. A to-be-closed
-    /// variable's slot is the exception, read by a close the region exits
-    /// for. From the header slot up the slots are the callee's (a vararg
+    /// variable's slot is the exception, read by the unwinder and by a close
+    /// the region exits for. From the header slot up the slots are the callee's (a vararg
     /// callee's extras sit below its header).
     ///
     /// # Safety

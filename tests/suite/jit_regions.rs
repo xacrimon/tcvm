@@ -8095,3 +8095,232 @@ fn vararg_functions_compile() {
         assert_eq!(result_under_gc_stress(src), want);
     }
 }
+
+/// `compiles_to`, with no `TBC` left to the interpreter; the statistics of
+/// the run compiled at the second count.
+fn closes_compiled(src: &str, want: &str) -> String {
+    compiles_to(src, want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit unsupported TBC"), 0, "{stats}");
+    }
+    stats
+}
+
+/// A scope with variables to close left at its end, by `break` and by
+/// `return`, innermost first, a false one among them; and one whose
+/// handler assigns a variable its function returns.
+#[test]
+fn to_be_closed_scopes_end() {
+    closes_compiled(
+        r##"
+          local log = {}
+          local function out(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end log[#log + 1] = table.concat(t, " ") end
+          local function closer(name) return setmetatable({}, {__close = function(_, e) out("-" .. name, e) end}) end
+          local function ends(n)
+            local s = 0
+            for i = 1, n do
+              do
+                local c <close> = closer("e" .. i)
+                s = s + i
+              end
+            end
+            return s
+          end
+          local function breaks(n)
+            local s = 0
+            for i = 1, n do
+              local c <close> = closer("b" .. i)
+              local d <close> = i % 2 == 0 and closer("d" .. i)
+              if i == n - 1 then break end
+              s = s + i
+            end
+            return s
+          end
+          local function returns(k)
+            local a <close> = closer("ra" .. k)
+            local b <close> = closer("rb" .. k)
+            local f <close> = false
+            return k, k + 1
+          end
+          local function shares(k)
+            local x = k
+            local a <close> = setmetatable({}, {__close = function() x = x + 100 end})
+            local g = function() return x end
+            return x, g
+          end
+          for k = 1, 4 do
+            out(ends(2), breaks(3), returns(k))
+            local v, g = shares(k)
+            out(v, g())
+          end
+          return table.concat(log, ";")"##,
+        "-e1 nil;-e2 nil;-b1 nil;-d2 nil;-b2 nil;-rb1 nil;-ra1 nil;3 1 1 2;1 101;-e1 nil;-e2 nil;-b1 nil;-d2 nil;-b2 nil;-rb2 nil;-ra2 nil;3 1 2 3;2 102;-e1 nil;-e2 nil;-b1 nil;-d2 nil;-b2 nil;-rb3 nil;-ra3 nil;3 1 3 4;3 103;-e1 nil;-e2 nil;-b1 nil;-d2 nil;-b2 nil;-rb4 nil;-ra4 nil;3 1 4 5;4 104",
+    );
+}
+
+/// An error under a pending variable, which the unwinder closes; a value
+/// that cannot be closed; an error in a `__close` with another pending
+/// below it; a `__close` that is a callable table.
+#[test]
+fn to_be_closed_and_errors() {
+    closes_compiled(
+        r##"
+          local log = {}
+          local function out(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end log[#log + 1] = table.concat(t, " ") end
+          local function closer(name) return setmetatable({}, {__close = function(_, e) out("-" .. name, e) end}) end
+          local function raises(k)
+            local a <close> = closer("e" .. k)
+            if k % 2 == 0 then error("boom" .. k, 0) end
+            return k
+          end
+          local function unclosable(k)
+            local ok, e = pcall(function() local z <close> = k > 2 and {} or nil; return 1 end)
+            return ok, (tostring(e):gsub("^.-:%d+: ", ""))
+          end
+          local function inner(k)
+            local a <close> = closer("ia" .. k)
+            do
+              local b <close> = setmetatable({}, {__close = function() error("in" .. k, 0) end})
+            end
+            return k
+          end
+          local callable = setmetatable({}, {__call = function(_, o) out("called", o.k) end})
+          local function through(k)
+            do
+              local t <close> = setmetatable({k = k}, {__close = callable})
+            end
+            return k
+          end
+          for k = 1, 4 do
+            out(pcall(raises, k))
+            out(unclosable(k))
+            out(pcall(inner, k))
+            out(through(k))
+          end
+          return table.concat(log, ";")"##,
+        "-e1 nil;true 1;true 1;-ia1 in1;false in1;called 1;1;-e2 boom2;false boom2;true 1;-ia2 in2;false in2;called 2;2;-e3 nil;true 3;false variable 'z' got a non-closable value;-ia3 in3;false in3;called 3;3;-e4 boom4;false boom4;false variable 'z' got a non-closable value;-ia4 in4;false in4;called 4;4",
+    );
+}
+
+/// A generic `for`'s closing value, closed where the loop ends, at a
+/// `break` and at a `return` inside it.
+#[test]
+fn a_generic_for_closes_its_value() {
+    closes_compiled(
+        r##"
+          local log = {}
+          local function out(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end log[#log + 1] = table.concat(t, " ") end
+          local function closer(name) return setmetatable({}, {__close = function(_, e) out("-" .. name, e) end}) end
+          local function iter(n, name)
+            local i = 0
+            return function() i = i + 1; if i <= n then return i end end, nil, nil, closer(name)
+          end
+          local function walk(k)
+            local s = 0
+            for i in iter(4, "g" .. k) do
+              if i == 3 and k % 2 == 0 then break end
+              if i == 2 and k % 3 == 0 then return -1 end
+              s = s + i
+            end
+            return s
+          end
+          for k = 1, 6 do out(walk(k)) end
+          return table.concat(log, ";")"##,
+        "-g1 nil;10;-g2 nil;3;-g3 nil;-1;-g4 nil;3;-g5 nil;10;-g6 nil;-1",
+    );
+}
+
+/// A `__close` that yields, called by a compiled `CLOSE` and by a compiled
+/// `RETURN`, which goes on where the handler returns.
+#[test]
+fn a_yield_in_a_compiled_close() {
+    closes_compiled(
+        r##"
+          local log = {}
+          local function out(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end log[#log + 1] = table.concat(t, " ") end
+          local function closer(name) return setmetatable({}, {__close = function(_, e) out("-" .. name, e) end}) end
+          local co = coroutine.wrap(function()
+            for i = 1, 3 do
+              do
+                local y <close> = setmetatable({}, {__close = function() out("in", i); coroutine.yield(i); out("out", i) end})
+              end
+              out("after", i)
+            end
+            local function r(i)
+              local y <close> = setmetatable({}, {__close = function() coroutine.yield(-i) end})
+              return i * 2
+            end
+            for i = 1, 3 do out("r", r(i)) end
+            return "done"
+          end)
+          for _ = 1, 7 do out("co", co()) end
+          return table.concat(log, ";")"##,
+        "in 1;co 1;out 1;after 1;in 2;co 2;out 2;after 2;in 3;co 3;out 3;after 3;co -1;r 2;co -2;r 4;co -3;r 6;co done",
+    );
+}
+
+/// A loop's region entered inside a scope it does not end, with the
+/// variable pending in its frame: the `RETURN` in the loop's body is
+/// outside the loop, so the region leaves and the interpreter closes.
+#[test]
+fn a_loop_region_returns_inside_a_scope() {
+    closes_compiled(
+        r##"
+          local log = {}
+          local function out(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end log[#log + 1] = table.concat(t, " ") end
+          local function closer(name) return setmetatable({}, {__close = function(_, e) out("-" .. name, e) end}) end
+          local function scan(name, n, stop)
+            local c <close> = closer(name)
+            local s = 0
+            for i = 1, n do
+              s = s + i
+              if i == stop then return s end
+            end
+            return -s
+          end
+          out(scan("a", 200, 150), scan("b", 10, 0), scan("c", 300, 300))
+          return table.concat(log, ";")"##,
+        "-a nil;-b nil;-c nil;11325 -55 45150",
+    );
+}
+
+/// A `__close` handler that replaces a global function its closing frame
+/// calls as a constant: the frame leaves behind the handler's return.
+#[test]
+fn a_dependency_broken_in_a_close_handler() {
+    closes_compiled(
+        r##"
+          function helper(i) return i end
+          local mt = {__close = function(o) if o.i == 40 then helper = function(i) return i * 1000 end end end}
+          local function work(i)
+            do
+              local c <close> = setmetatable({i = i}, mt)
+            end
+            return helper(i) + 1
+          end
+          local s = 0
+          for i = 1, 60 do s = s + work(i) end
+          return tostring(s)"##,
+        "1050840",
+    );
+}
+
+/// A `RETURN` of a call's results inside a generic `for` whose closing
+/// value is nil stays compiled.
+#[test]
+fn a_return_up_to_top_inside_a_generic_for() {
+    let stats = closes_compiled(
+        r##"
+          local function id(x) return x end
+          local t = {5, 6, 7}
+          local function first(t) for _, v in pairs(t) do return id(v) end end
+          local s = 0
+          for i = 1, 300 do s = s + first(t) end
+          return tostring(s)"##,
+        "1500",
+    );
+    if JIT {
+        assert!(count(&stats, "jit exit Leave") < 10, "{stats}");
+    }
+}

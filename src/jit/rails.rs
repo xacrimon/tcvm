@@ -41,7 +41,7 @@ fn ir_ops_are_the_listed_ones() {
 const HELPER_LIST: &str = "\
     FMod Sin Cos Tan Asin Acos Exp Log Log2 Log10 Pow Atan2 LibmFmod \
     ArithCoerce Unm BNot Len Concat UpvalBarrier Barrier NewClosure NoteClosure \
-    OpenUpval Close BoxInt NewTable SetList VarargGet VarargTable TforNext TforIpairs TopArgs \
+    OpenUpval Close TbcPush TbcPop BoxInt NewTable SetList VarargGet VarargTable TforNext TforIpairs TopArgs \
     VarargAll Mm IndexFn NewIndexFn Index GetStr SetStr NewIndex Type \
     GetMetatable SetMetatable RawGet RawSet RawLen ToString \
     ToNumber StrSub StrByte TInsert TRemove LandResults";

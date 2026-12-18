@@ -34,8 +34,8 @@ impl<'gc> Builder<'_, 'gc> {
 
     /// `TFORPREP`, as `op_tforprep` leaves the registers for the form the
     /// `TFORCALL` at `to` has: a walk by position needs the iterator and a
-    /// table state it was chosen for; any other iterator is called. A value
-    /// to close leaves.
+    /// table state it was chosen for; any other iterator is called. The
+    /// closing value is a to-be-closed variable in `R[a + 2]`.
     pub(super) fn tforprep(&mut self, pc: u32, i: Instruction, to: u32) {
         let a = i.a();
         let (iter, st, control, closing) = (
@@ -50,9 +50,6 @@ impl<'gc> Builder<'_, 'gc> {
         if word.generic_op() != Bc::TFORCALL {
             return self.deopt(ExitTag::Unsupported);
         }
-        let closes = self.e.emit(Op::Truthy, Rep::B1, 0, closing.0, 0, 0);
-        let tag = ExitTag::Leave as u16;
-        (self.e).emit(Op::GuardNot, Rep::None, tag, closes.0, s.0, u32::MAX);
         let pos = match word.op() {
             Bc::TFORCALL_NEXT => {
                 let next = self.konst(Value::function(self.ctx.next_fn()));
@@ -70,6 +67,10 @@ impl<'gc> Builder<'_, 'gc> {
             }
             _ => self.nil(),
         };
+        if self.e.cur.is_none() {
+            return;
+        }
+        self.tbc(a + 2, closing, s);
         if self.e.cur.is_none() {
             return;
         }

@@ -909,6 +909,10 @@ helpers! {
     // the frame. `Close` clears the flag with the frame's last.
     OpenUpval    FRAME  1 ()            Ptr  ANY [] [FRAME] [ALLOCS];
     Close        FRAME  1 ()            None ANY [SLOT FRAME] [UPVAL FRAME] [];
+    // A to-be-closed variable (`imm`: its register) onto the thread's list,
+    // flagging the frame, and the innermost one off it again.
+    TbcPush      FRAME  1 ()            None ANY [SLOT] [FRAME] [];
+    TbcPop       FRAME  1 ()            None ANY [] [FRAME] [];
     // An integer outside 32 bits, boxed.
     BoxInt       RT     0 (I64)         Val  INT [] [] [ALLOCS];
     NewTable     RT     0 (I64)         Val  TAB [] [] [ALLOCS];

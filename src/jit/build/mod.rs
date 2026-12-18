@@ -10,6 +10,7 @@ mod forin;
 mod invert;
 pub(crate) mod meta;
 mod tables;
+mod tbc;
 mod vararg;
 
 use cfg::{Cfg, RegSet};
@@ -673,10 +674,8 @@ impl<'gc> Builder<'_, 'gc> {
         }
     }
 
-    /// Close the cells open from `R[a]` up. No compiled `CLOSE` or `RETURN`
-    /// can meet a pending to-be-closed variable: compiled code leaves before
-    /// it makes one, and one pending where a loop region was entered has a
-    /// scope around the loop, which only code outside the region ends.
+    /// Close the cells open from `R[a]` up, behind the to-be-closed
+    /// variables pending there (`close_pending`).
     fn close(&mut self, a: u8) {
         let open = self.cfg.open_in[self.pc as usize];
         if !open.iter().any(|r| r >= a as usize) {
@@ -743,6 +742,13 @@ impl<'gc> Builder<'_, 'gc> {
     /// The results are stored behind the close: their slots may be cells'.
     fn ret(&mut self, i: Instruction) {
         let (a, b) = (i.a(), i.b());
+        match b {
+            0 => self.none_pending(),
+            _ => self.close_pending(0),
+        }
+        if self.e.cur.is_none() {
+            return;
+        }
         self.close(0);
         if self.e.cur.is_none() {
             return;
@@ -1396,7 +1402,16 @@ impl<'gc> Builder<'_, 'gc> {
                 }
             }
             CLOSURE => self.new_closure(pc, i),
-            CLOSE => self.close(i.a()),
+            CLOSE => {
+                self.close_pending(a);
+                if !self.e.cur.is_none() {
+                    self.close(a);
+                }
+            }
+            TBC => {
+                let (v, s) = (self.reg(a), self.state());
+                self.tbc(a, v, s);
+            }
             RETURN => self.ret(i),
             RETURN0 => {
                 let nil = self.e.k64(Rep::Val, Value::nil().to_raw());

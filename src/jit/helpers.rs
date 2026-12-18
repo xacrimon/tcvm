@@ -10,7 +10,7 @@ use crate::env::MetamethodBits;
 use crate::env::function::{Function, LuaFn, NativeClosure, Prototype, Upvalue, UpvalueCell};
 use crate::env::string::{LuaString, MAX_LEN};
 use crate::env::table::{Step, Table, TableState};
-use crate::env::thread::ThreadState;
+use crate::env::thread::{TbcEntry, ThreadState};
 use crate::env::value::Value;
 use crate::instruction::ArithKind;
 use crate::instruction::TFOR_VARS;
@@ -55,6 +55,8 @@ pub(crate) fn address(h: Helper) -> usize {
         Helper::NoteClosure => jit_note_closure as _,
         Helper::OpenUpval => jit_open_upval as _,
         Helper::Close => jit_close as _,
+        Helper::TbcPush => jit_tbc_push as _,
+        Helper::TbcPop => jit_tbc_pop as _,
         Helper::BoxInt => jit_box_i64 as _,
         Helper::NewTable => jit_newtable as _,
         Helper::SetList => jit_setlist as _,
@@ -341,6 +343,40 @@ pub(crate) extern "C" fn jit_close(
         unsafe { frame::clear_flags(base, frame::flag::HAS_OPEN) };
     }
     if tail {
+        unsafe { frame::clear_flags(base, frame::flag::HAS_TBC) };
+    }
+}
+
+/// `TBC` of `R[r]`, a value with a `__close`, which the caller stored: the
+/// unwinder reads it from its slot.
+pub(crate) extern "C" fn jit_tbc_push(
+    _rt: *const State<'static>,
+    thread: *mut ThreadState<'static>,
+    base: *mut Value<'static>,
+    r: u64,
+) {
+    let ts = unsafe { &mut *thread };
+    let slot = ts.slot_index(base) + r as usize;
+    ts.tbc_list.push(TbcEntry::Slot(slot));
+    unsafe { frame::set_flags(base, frame::flag::HAS_TBC) };
+}
+
+/// Take `R[r]`, the frame's innermost pending variable, off the list before
+/// its `__close` is called, as `close_tbc` does, the flag going with the
+/// frame's last.
+pub(crate) extern "C" fn jit_tbc_pop(
+    _rt: *const State<'static>,
+    thread: *mut ThreadState<'static>,
+    base: *mut Value<'static>,
+    r: u64,
+) {
+    let ts = unsafe { &mut *thread };
+    let bottom = ts.slot_index(base);
+    let entry = ts.tbc_list.pop();
+    if !matches!(entry, Some(TbcEntry::Slot(s)) if s == bottom + r as usize) {
+        crate::jit::bug!("R[{r}] is not the innermost to-be-closed variable");
+    }
+    if !has_tbc_from(ts, bottom) {
         unsafe { frame::clear_flags(base, frame::flag::HAS_TBC) };
     }
 }
