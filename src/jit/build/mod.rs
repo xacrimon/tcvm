@@ -10,6 +10,7 @@ mod forin;
 mod invert;
 pub(crate) mod meta;
 mod tables;
+mod vararg;
 
 use cfg::{Cfg, RegSet};
 
@@ -1413,6 +1414,9 @@ impl<'gc> Builder<'_, 'gc> {
             }
             CALL | CALL_R0 | CALL_R1 | CALLS | CALLS_R0 | CALLS_R1 => self.call(i),
             TAILCALL => self.tail_call(i),
+            VARARGPREP => self.varargprep(pc),
+            VARARG => self.vararg(i),
+            VARARGGET => self.varargget(i),
             TFORPREP => self.tforprep(pc, i, fall.unwrap()),
             TFORCALL | TFORCALL_NEXT | TFORCALL_IPAIRS => self.tforcall(i),
             TFORLOOP => self.tforloop(i, fall.unwrap(), jump.unwrap()),

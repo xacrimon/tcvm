@@ -81,6 +81,9 @@ fields! {
     // The frame's function, from the base: its closure under header flags.
     // It is the frame's for as long as that runs.
     FrameFn  -32,              8 Val FUN IMMUTABLE false;
+    // The frame's word 0 whole: its top 16 bits are `d` (`vm::frame`), which
+    // the frame never changes.
+    FrameWord -32,             8 I64 ANY IMMUTABLE false;
     // The frame's word 0 as a tail call writes it for its callee: the cell.
     FrameCell -32,             8 Ptr ANY FRAME     false;
     // The frame's flags (`vm::frame::flag`), from the base.

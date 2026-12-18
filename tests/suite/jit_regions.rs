@@ -8056,3 +8056,42 @@ fn generic_for_in_each_form() {
         assert_eq!(result_under_gc_stress(src), want);
     }
 }
+
+/// A vararg function's bytecodes: a fixed count of extras with fewer and
+/// more given, all of them up to `top` for a call, a return, a table and a
+/// tail call, and named varargs by index and by `n`.
+#[test]
+fn vararg_functions_compile() {
+    let src = "local function first3(...) local a, b, c = ...; return (a or 0) + (b or 0) * 10 + (c or 0) * 100 end
+        local function count(...) return select('#', ...) end
+        local function fwd(...) return count(...) + first3(...) end
+        local function pack2(x, ...) local t = {...}; return #t + x end
+        local function nth(n, ...) local a <const> = ...; return (select(n, ...)) end
+        local function tab(...) local t = table.pack(...); return t.n end
+        local function named(...t) return t.n + (t[1] or 0) + (t[2] or 0) end
+        local function getv(i, ...v) return (v[i] or -1) + v.n end
+        local function tailv(...) return first3(...) end
+        local function ret(...) return ... end
+        local function mid(...) local a, b = ret(...); return (a or 0) + (b or 0) end
+        local s = 0
+        for i = 1, 300 do
+          s = s + first3() + first3(i) + first3(i, 2) + first3(i, 2, 3) + first3(i, 2, 3, 4, 5)
+          s = s + count() + count(nil, nil) + fwd(i, 1) + pack2(i) + pack2(i, 1, 2, 3)
+          s = s + nth(2, i, i * 2, i * 3) + tab(i, nil, i) + tailv(1, i) + mid(i, i) + mid()
+          s = s + named(i, 2, 3) + named() + getv(1, i) + getv(3, i) + getv(2, 7, i)
+        end
+        return tostring(s)";
+    let want = "1290300";
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        for op in ["VARARGPREP", "VARARG", "VARARGGET"] {
+            assert_eq!(
+                count(&stats, &format!("jit unsupported {op}")),
+                0,
+                "{stats}"
+            );
+        }
+        assert_eq!(result_under_gc_stress(src), want);
+    }
+}
