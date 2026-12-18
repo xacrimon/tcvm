@@ -52,6 +52,10 @@ pub(crate) struct Selected {
     /// The compile rests on a dependency: its lazy exits are selected, and
     /// its entries patchable. Set before selection.
     pub(crate) lazy: bool,
+    /// The slots past its base a frame of the region writes, where that is
+    /// more than its function's window (calls staged above it), else 0:
+    /// every entry checks them.
+    pub(crate) window: u32,
 }
 
 /// What a value live across a call is in its site map.
@@ -91,6 +95,7 @@ impl Default for Selected {
             homes: Vec::new(),
             site_reps: Vec::new(),
             lazy: false,
+            window: 0,
         }
     }
 }

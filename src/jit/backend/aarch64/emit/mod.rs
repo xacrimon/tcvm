@@ -172,11 +172,26 @@ pub(crate) fn emit(
     } else {
         em.a.bind(dispatch);
     }
+    // Room for the calls the region stages above its frame's window
+    // (`jit_window` grows the stack and enters again).
+    let no_room = (s.window != 0).then(|| {
+        let l = em.a.new_label();
+        (em.a).ldr(Gpr(9), THREAD, crate::jit::layout::THREAD_STACK_END as i32);
+        em.a.add_imm(Sz::X, Gpr(10), BASE, 8 * s.window as u64);
+        em.a.cmp(Sz::X, Gpr(10), Gpr(9));
+        em.a.b_cond(Cond::Hi, l);
+        l
+    });
     if let Some(f) = &fast {
         em.load_params(f);
     }
     em.a.adr(X16, em.labels[0]);
     em.a.b_far(addr!(abi::level_enter));
+    if let Some(l) = no_room {
+        em.a.bind(l);
+        em.a.ldr_label(INSN, em.region_word);
+        em.a.b_far(addr!(crate::jit::jit_window));
+    }
     if let (Some(f), Some(e)) = (&fast, &entries) {
         em.entry_stubs(f, e);
     }

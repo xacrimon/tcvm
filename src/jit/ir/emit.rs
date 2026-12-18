@@ -686,7 +686,7 @@ impl Emitter {
             bug!("high-level {:?} in a low-level graph", i.op);
         }
         match i.op {
-            Op::LazyExit if !self.lazy_due => return Val::NONE,
+            Op::LazyExit if !self.lazy_due && i.b == 0 => return Val::NONE,
             Op::LazyExit => self.lazy_due = false,
             Op::Call
             | Op::CallEntry

@@ -7881,3 +7881,122 @@ fn missed_calls_go_on_in_a_level() {
         assert_eq!(result_under_gc_stress(src), want);
     }
 }
+
+/// Arithmetic on tables with metamethods: the form the interpreter gave
+/// the site names the operand, and the arm calls its metamethod with the
+/// operands as written (an immediate's side included), a constant where
+/// the class is known; numbers at the same site take the other arm; an
+/// error raised and a yield inside one.
+#[test]
+fn arithmetic_metamethods_are_called() {
+    let src = "local out = {} local function print(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end out[#out + 1] = table.concat(t, ' ') end local V = {}
+        V.__index = V
+        local function new(x, y) return setmetatable({x = x, y = y}, V) end
+        V.__add = function(a, b) return new(a.x + b.x, a.y + b.y) end
+        V.__mul = function(a, b)
+          if type(a) == 'number' then return new(a * b.x, a * b.y) end
+          if type(b) == 'number' then return new(a.x * b, a.y * b) end
+          return a.x * b.x + a.y * b.y
+        end
+        V.__sub = function(a, b) return new(a.x - b.x, a.y - b.y) end
+        V.__idiv = function(a, b) return a.x // b end
+        local acc = new(0, 0)
+        local s = 0
+        for i = 1, 300 do
+          local v = new(i, -i)
+          acc = acc + v * 2 - new(1, 1)
+          s = s + v * v + (3 * v).x + v // 7
+          local n = i + 1
+          s = s + n * 2
+        end
+        print(acc.x, acc.y, s)
+        local function mixed(a, b) return a + b end
+        local t = 0
+        for i = 1, 300 do
+          local r = i % 3 == 0 and mixed(new(i, 0), new(1, 1)) or mixed(i, i)
+          t = t + (type(r) == 'number' and r or r.x)
+        end
+        print(t)
+        print(pcall(function() local v = new(1, 2); for i = 1, 100 do v = v + (i < 99 and v or error('boom')) end end))
+        local co = coroutine.wrap(function() local Y = setmetatable({}, {__add = function(a, b) return coroutine.yield(b) end}); local s = 0; for i = 1, 50 do s = s + (Y + i) end return s end)
+        local r = co(); while r < 1000 do r = co(r * 2) end print(r)
+        return table.concat(out, ';')";
+    let want = "90000 -90600 18322771;75250;false c:29: boom;2550";
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        // Each site leaves once, before its record says a metamethod ran.
+        assert!(count(&stats, "jit exit Mm") <= 24, "{stats}");
+        assert_eq!(result_under_gc_stress(src), want);
+    }
+}
+
+/// `__unm`, `__bnot`, `__concat`, `__len`, the compares (`__eq` only of two
+/// different tables, `>` and `>=` with the operands swapped) and function
+/// `__index` and `__newindex`, each beside plain operands at the same
+/// sites; a compare that raises and yields inside metamethods.
+#[test]
+fn other_metamethods_are_called() {
+    let src = "local out = {} local function print(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end out[#out + 1] = table.concat(t, ' ') end local log = {}
+        local M = {}
+        M.__unm = function(a) return a.v * -1 end
+        M.__bnot = function(a) return a.v + 1000 end
+        M.__concat = function(a, b) return (type(a) == 'table' and a.v or a) .. '|' .. (type(b) == 'table' and b.v or b) end
+        M.__len = function(a) return a.v * 2 end
+        M.__lt = function(a, b) return (type(a) == 'table' and a.v or a) < (type(b) == 'table' and b.v or b) end
+        M.__le = function(a, b) return (type(a) == 'table' and a.v or a) <= (type(b) == 'table' and b.v or b) end
+        M.__eq = function(a, b) log[#log + 1] = 'eq'; return a.v == b.v end
+        M.__index = function(t, k) return k .. t.v end
+        M.__newindex = function(t, k, v) rawset(t, k, v * 2) end
+        local function new(v) return setmetatable({v = v}, M) end
+        local P = setmetatable({}, {__index = function(t, k) return 7 end})
+        local s, txt = 0, {}
+        for i = 1, 300 do
+          local a, b = new(i), new(i % 5)
+          s = s + -a + ~a + #a
+          if a < b then s = s + 1 end
+          if a <= b then s = s + 2 end
+          if a > b then s = s + 4 end
+          if b >= a then s = s + 8 end
+          if a == b then s = s + 16 end
+          if a ~= new(i) then s = s + 32 end
+          if a == a then s = s + 64 end
+          if i < 3 or i > 297 then txt[#txt + 1] = a .. b; txt[#txt + 1] = a .. 'x'; txt[#txt + 1] = 1 .. a; txt[#txt + 1] = a.zz end
+          a.w = i; s = s + a.w + P.q + #a.zz
+          local plain = {v = i}
+          s = s + #plain + (plain == plain and 1 or 0) + (i < i + 1 and 1 or 0)
+        end
+        print(s, #log, table.concat(txt, ','))
+        print(pcall(function() local a = new(1); for i = 1, 100 do if i > 98 then return a < {} end end end))
+        local Y = setmetatable({}, {__lt = function(a, b) return coroutine.yield(1) end, __index = function(t, k) return coroutine.yield(k) end})
+        local co = coroutine.wrap(function() local n = 0; for i = 1, 60 do if Y < i then n = n + 1 end; n = n + Y.z end return 'done' .. n end)
+        local r, k = co(), 0; while type(r) ~= 'string' or r:sub(1, 4) ~= 'done' do k = k + 1; r = co(r == 1 and (k % 3 == 0) or 2) end print(r, k)
+        return table.concat(out, ';')";
+    let want = "505180 600 1|1,1|x,1|1,zz1,2|2,2|x,1|2,zz2,298|3,298|x,1|298,zz298,299|4,299|x,1|299,zz299,300|0,300|x,1|300,zz300;false c:7: attempt to compare number with table;done180 120";
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        // Each site leaves once, before its record says a metamethod ran.
+        assert!(count(&stats, "jit exit Mm") <= 24, "{stats}");
+        assert_eq!(result_under_gc_stress(src), want);
+    }
+}
+
+/// Calls staged above the window as the frames climb the stack: an entry
+/// that finds no room for one grows the stack first.
+#[test]
+fn staged_calls_have_room_at_every_depth() {
+    let src = "local V = setmetatable({}, {__add = function(a, b) return 1 end})
+        local function deep(n) if n == 0 then return V + V end return deep(n - 1) + (V + V) end
+        local s = 0
+        for d = 1, 400 do s = s + deep(d) end
+        local co = coroutine.wrap(function() local s = 0 for d = 1, 400 do s = s + deep(d) end return s end)
+        return s .. ' ' .. co()";
+    let want = "80600 80600";
+    assert_eq!(result(src, false), want);
+    compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(result_on_small_stacks(src), want);
+        assert_eq!(result_under_gc_stress(src), want);
+    }
+}

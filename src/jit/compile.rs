@@ -367,7 +367,11 @@ fn compile_once<'gc>(
     // A region that only leaves does no work: none of its loops comes
     // around and nothing returns.
     let around = |b: &crate::jit::ir::Block| low.g.block(*b).npreds > low.g.block(*b).nfwd;
-    let returns = (low.g.insts.iter()).any(|i| i.op == crate::jit::ir::ops::Op::Ret);
+    // A tail call is the frame's return, made by its callee.
+    let returns = (low.g.insts.iter()).any(|i| {
+        use crate::jit::ir::ops::Op;
+        matches!(i.op, Op::Ret | Op::TailEntry | Op::TailDirect)
+    });
     if !low.g.order.iter().any(around) && !returns {
         return Err(Bail::Useless);
     }
@@ -417,10 +421,18 @@ fn compile_once<'gc>(
     }
     mark!(3);
     // A function region of fixed arity takes Lua calls (its fast entry).
+    let slots = closure.proto.max_stack_size as u32;
+    let staged = (high.sites.calls.iter()).any(|c| c.a as u32 >= slots);
+    let window = if staged {
+        slots + crate::jit::build::meta::STAGED
+    } else {
+        0
+    };
+    sel.window = window;
     let fast = (cfg.code[pc as usize].op() == crate::instruction::Op::FUNC
         && !closure.proto.is_vararg)
         .then(|| target::emit::Fast {
-            window: closure.proto.max_stack_size as u32,
+            window: slots.max(window),
             params: closure.proto.num_params as u32,
         });
     let mut em = target::emit::emit(sel, out, crate::jit::layout::rt_word(ctx) as u64, fast)?;
@@ -557,7 +569,7 @@ fn compile_once<'gc>(
             protos: protos.into_boxed_slice(),
             site_protos: Box::new([]),
             entry_pc: pc,
-            window: 0,
+            window: window as u16,
             nest: nest.into_boxed_slice(),
             num_spills: em.num_spills,
             #[cfg(target_arch = "aarch64")]

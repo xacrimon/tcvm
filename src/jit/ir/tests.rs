@@ -1247,6 +1247,7 @@ mod fields {
             constant: crate::jit::ir::sites::Walk::NONE,
             pinned: false,
             result: Fact::ANY,
+            call: false,
         };
         t.e().sites.field(s).unwrap()
     }

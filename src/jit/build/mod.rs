@@ -7,6 +7,7 @@
 
 pub(crate) mod cfg;
 mod invert;
+pub(crate) mod meta;
 mod tables;
 
 use cfg::{Cfg, RegSet};
@@ -142,6 +143,9 @@ struct Builder<'a, 'gc> {
     /// The shapes the site records name: those the code compares with
     /// (`Sites::kept`) the region keeps alive.
     shapes: Vec<crate::env::Shape<'gc>>,
+    /// The instruction being emitted made a call no bytecode shows (a
+    /// metamethod's): a lazy exit follows it.
+    lazy_after: bool,
     /// The holder's slot the walk under way found, for its type.
     holder_slot: Option<crate::env::shape::Field<'gc>>,
     /// The prototypes of known Lua callees (`KnownLua::index`).
@@ -199,6 +203,7 @@ pub(crate) fn build<'gc>(
         mc: ctx.mutation(),
         deps: Vec::new(),
         string_arith: None,
+        lazy_after: false,
         cfg,
         flow,
         of,
@@ -1029,7 +1034,8 @@ impl<'gc> Builder<'_, 'gc> {
             // Where a dependency may break, a frame of an invalidated region
             // leaves; the emitter keeps the exit only behind a call or a
             // table-writing helper.
-            if is_call(i.op())
+            if std::mem::take(&mut self.lazy_after)
+                || is_call(i.op())
                 || matches!(
                     i.op().unquickened(),
                     Bc::SETFIELD
@@ -1249,9 +1255,16 @@ impl<'gc> Builder<'_, 'gc> {
             }
             CONCAT => {
                 let (x, y) = (self.reg(b), self.reg(i.c()));
-                let s = self.state();
-                let v = self.e.emit(Op::Concat, Rep::Val, 0, x.0, y.0, s.0);
-                self.set(a, v);
+                if self.proto.feedback.bits(pc as usize) & fb::MM != 0 && self.can_stage() {
+                    self.concat_mm(a, x, y);
+                } else {
+                    let s = self.state();
+                    let v = self.e.emit(Op::Concat, Rep::Val, 0, x.0, y.0, s.0);
+                    self.set(a, v);
+                }
+                if self.e.cur.is_none() {
+                    return;
+                }
                 // It allocates: past the collector's threshold the code
                 // leaves after the instruction.
                 let after = self.state_at(pc + 1);
@@ -1268,11 +1281,15 @@ impl<'gc> Builder<'_, 'gc> {
             UNM => {
                 let x = self.reg(b);
                 if let Some(aux) = self.seen(pc, i, [x, x], arith::SMALL) {
-                    let s = self.state();
-                    let v = self
-                        .e
-                        .emit(Op::Unm, Rep::Val, aux & !(15 << 8), x.0, s.0, 0);
-                    self.set(a, v);
+                    let aux = aux & !(15 << 8);
+                    if aux & arith::MM != 0 && self.can_stage() {
+                        let bit = crate::env::MetamethodBits::UNM;
+                        self.arith_mm(a, [x, x], [x, x], 0, bit, Op::Unm, aux);
+                    } else {
+                        let s = self.state();
+                        let v = self.e.emit(Op::Unm, Rep::Val, aux, x.0, s.0, 0);
+                        self.set(a, v);
+                    }
                 }
             }
             // `~x` is `x ~ -1`: the same coercions.
@@ -1280,18 +1297,27 @@ impl<'gc> Builder<'_, 'gc> {
                 let x = self.reg(b);
                 let ones = self.e.k64(Rep::Val, Value::small(-1).to_raw());
                 if let Some(aux) = self.seen(pc, i, [x, ones], arith::SMALL) {
-                    let s = self.state();
                     let aux = aux | ArithKind::BXor as u16;
-                    let v = self.e.emit(Op::Arith, Rep::Val, aux, x.0, ones.0, s.0);
-                    self.set(a, v);
+                    if aux & arith::MM != 0 && self.can_stage() {
+                        let bit = crate::env::MetamethodBits::BNOT;
+                        self.arith_mm(a, [x, ones], [x, x], 0, bit, Op::Arith, aux);
+                    } else {
+                        let s = self.state();
+                        let v = self.e.emit(Op::Arith, Rep::Val, aux, x.0, ones.0, s.0);
+                        self.set(a, v);
+                    }
                 }
             }
             LEN => {
                 let x = self.reg(b);
-                let s = self.state();
-                // Lowered here where the operand's fact is final.
-                let v = self.e.lower(Op::Len, Rep::Val, 0, x.0, s.0, 0);
-                self.set(a, v);
+                if self.proto.feedback.bits(pc as usize) & fb::MM != 0 && self.can_stage() {
+                    self.len_mm(a, x);
+                } else {
+                    let s = self.state();
+                    // Lowered here where the operand's fact is final.
+                    let v = self.e.lower(Op::Len, Rep::Val, 0, x.0, s.0, 0);
+                    self.set(a, v);
+                }
             }
             LOADI => {
                 let v = self.e.k64(Rep::Val, Value::small(i.imm()).to_raw());
@@ -1430,10 +1456,32 @@ impl<'gc> Builder<'_, 'gc> {
                         if info.reversed { (k, reg) } else { (reg, k) }
                     };
                     if let Some(aux) = self.seen(pc, self.cfg.code[pc as usize], [x, y], 0) {
-                        let s = self.state();
                         let aux = aux | info.kind as u16;
-                        let v = self.e.emit(Op::Arith, Rep::Val, aux, x.0, y.0, s.0);
-                        self.set(a, v);
+                        // The form names the operand that had the
+                        // metamethod: the register, for an immediate's.
+                        // A commutative op's immediate may have been the
+                        // left operand, which only a metamethod can tell.
+                        let left = !regs && !info.reversed && i.c() & 1 != 0;
+                        let args = if left { [y, x] } else { [x, y] };
+                        let side = match op {
+                            ARITH_MM => Some(0),
+                            ARITH_MM_R => Some(1),
+                            ARITH_MMI => Some((info.reversed || left) as usize),
+                            // A site that also saw a metamethod, its form
+                            // gone again: the register, or the left one.
+                            _ if aux & arith::MM != 0 => {
+                                Some((!regs && (info.reversed || left)) as usize)
+                            }
+                            _ => None,
+                        };
+                        if let Some(side) = side.filter(|_| self.can_stage()) {
+                            let bit = crate::vm::ops::arith::kind_mm(info.kind);
+                            self.arith_mm(a, [x, y], args, side, bit, Op::Arith, aux);
+                        } else {
+                            let s = self.state();
+                            let v = self.e.emit(Op::Arith, Rep::Val, aux, x.0, y.0, s.0);
+                            self.set(a, v);
+                        }
                     }
                 }
                 f if matches!(f, Family::CmpReg | Family::CmpImm)
@@ -1467,6 +1515,13 @@ impl<'gc> Builder<'_, 'gc> {
                         }
                     };
                     let aux = cc as u16 | self.compared(pc, i);
+                    if aux & arith::MM != 0 && self.can_stage() {
+                        let (yes, no) = match i.generic_op().branch_sense() {
+                            Some(false) => (fall, jump),
+                            _ => (jump, fall),
+                        };
+                        return self.compare_mm(cc, aux, x, y, yes, no);
+                    }
                     let s = self.state();
                     let c = self.e.emit(Op::Compare, Rep::B1, aux, x.0, y.0, s.0);
                     // No kind the site saw is possible here: it left.

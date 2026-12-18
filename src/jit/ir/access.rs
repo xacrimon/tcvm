@@ -399,13 +399,41 @@ impl Emitter {
                 self.kind_test(v, case, state);
                 let (b, f, k) = self.slot(base, case.loc);
                 // `__newindex` fires only on a nil slot.
-                if !self.sites.lacks(case.rec, MetamethodBits::NEWINDEX) {
+                let asks = !self.sites.lacks(case.rec, MetamethodBits::NEWINDEX);
+                if asks && site.call {
+                    // On a nil slot the helper stores, or fails for the
+                    // function's call.
                     let old = self.load(f, b, k);
-                    let (rec, bit) = (Some(case.rec), MetamethodBits::NEWINDEX);
-                    self.nil_guard(t, rec, old, bit, ExitTag::Mm, state);
+                    let nil = self.is_nil(old);
+                    let mut done = self.new_join::<0>();
+                    let (asked, has) = self.fork(nil, false, false);
+                    if self.arm(asked) {
+                        self.field_helped(site, recv, v, state);
+                        if !self.cur.is_none() {
+                            self.leave(&mut done, []);
+                        }
+                    }
+                    if self.arm(has) {
+                        self.barrier(t, v);
+                        self.emit(Op::Store, Rep::None, f as u16, b.0, v.0, k);
+                        self.leave(&mut done, []);
+                    }
+                    self.join(done);
+                } else {
+                    if asks {
+                        let old = self.load(f, b, k);
+                        let (rec, bit) = (Some(case.rec), MetamethodBits::NEWINDEX);
+                        self.nil_guard(t, rec, old, bit, ExitTag::Mm, state);
+                    }
+                    self.barrier(t, v);
+                    self.emit(Op::Store, Rep::None, f as u16, b.0, v.0, k);
                 }
-                self.barrier(t, v);
-                self.emit(Op::Store, Rep::None, f as u16, b.0, v.0, k);
+            }
+            // A class with `__newindex` is asked before a key is added.
+            Form::Transition
+                if site.call && !self.sites.lacks(case.rec, MetamethodBits::NEWINDEX) =>
+            {
+                self.field_helped(site, recv, v, state);
             }
             Form::Transition => {
                 let (rec, bit) = (Some(case.rec), MetamethodBits::NEWINDEX);
@@ -541,12 +569,58 @@ impl Emitter {
     /// or an exit where it failed.
     fn field_helped(&mut self, site: &FieldSite, recv: Val, v: Val, state: Val) -> Val {
         let key = self.emit(Op::KObj, Rep::Val, TypeSet::STR.bits(), site.key, 0, 0);
-        if v.is_none() {
-            self.helped(Helper::Index, 0, &[recv, key], state)
+        let get = v.is_none();
+        let (h, lookup) = if get {
+            (Helper::Index, Helper::IndexFn)
         } else {
-            self.helped(Helper::NewIndex, 0, &[recv, key, v], state);
-            Val::NONE
+            (Helper::NewIndex, Helper::NewIndexFn)
+        };
+        let args = [recv, key, v];
+        let args = &args[..2 + !get as usize];
+        if !site.call {
+            let r = self.helped(h, 0, args, state);
+            return if get { r } else { Val::NONE };
         }
+        // Where the helper fails, the function the metamethod names is
+        // called with the receiver, as the interpreter stages it
+        // (`vm::ops::meta::stage_mm`); anything else leaves with `Mm`.
+        let r = self.call(h, 0, args);
+        let fail = self.k64(Rep::I64, HELPER_FAIL_VAL);
+        let ok = self.cmp(Op::Cmp, Cc::Ne, r, fail);
+        let mut on = self.new_join::<1>();
+        let (done, failed) = self.fork(ok, false, true);
+        if self.arm(done) {
+            self.leave(&mut on, [r]);
+        }
+        if self.arm(failed) {
+            let f = self.call(lookup, 0, &[recv, key]);
+            self.check_type(f, TypeSet::FUN, ExitTag::Mm, state);
+            let (pc, _) = self.g.entries(state);
+            let site = self.sites.call(super::sites::CallSite {
+                a: self.slots as u8,
+                b: args.len() as u8 + 1,
+                c: 1 + get as u8,
+                pc,
+                known: super::sites::Known::None,
+            });
+            let Some(site) = site else {
+                self.bail(crate::jit::compile::Bail::TooLarge);
+                return Val::NONE;
+            };
+            let at = self.g.extra.len() as u32;
+            self.g.extra.push(f.0);
+            self.g.extra.extend(args.iter().map(|x| x.0));
+            let n = args.len() as u32 + 1;
+            // Its rewrite is copy 1's, wherever this one runs.
+            let c = if self.lowered {
+                self.lower(Op::Call, Rep::Val, site, at, n, state.0)
+            } else {
+                self.emit(Op::Call, Rep::Val, site, at, n, state.0)
+            };
+            self.leave(&mut on, [if get { c } else { r }]);
+        }
+        let r = self.join(on).map_or(Val::NONE, |[r]| r);
+        if get { r } else { Val::NONE }
     }
 
     /// The named slot at `loc` of the table `base`: the access's base,

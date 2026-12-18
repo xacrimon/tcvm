@@ -328,6 +328,7 @@ impl<'gc> Builder<'_, 'gc> {
             constant,
             pinned: false,
             result: Fact::ANY,
+            call: self.can_stage() && self.cfg.open_in[self.pc as usize].iter().next().is_none(),
         };
         // More shapes than a site takes: megamorphic, the helper's.
         if shapes.len() <= MAX_SHAPES {
@@ -626,6 +627,8 @@ impl<'gc> Builder<'_, 'gc> {
         // Lowered here where the receiver's fact is final, else by copy 1.
         let v = (self.e).lower(Op::GetField, Rep::Val, site, recv.0, s.0, 0);
         self.set(dst, v);
+        // A function `__index` may have run.
+        self.lazy_after = self.e.sites.fields[site as usize].call;
     }
 
     /// `recv[K[e]] = R[a]`.

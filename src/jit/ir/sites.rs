@@ -168,6 +168,10 @@ pub(crate) struct FieldSite {
     pub(crate) pinned: bool,
     /// What every value a load gives is, where no case may take the helper.
     pub(crate) result: Fact,
+    /// Where the helper fails, a function `__index` or `__newindex` may be
+    /// called from here (`access::field_helped`): a call can be staged
+    /// above the window and no cell is open on a register.
+    pub(crate) call: bool,
 }
 
 /// A call (`Op::Call`): the header's slot, the bytecode's argument and

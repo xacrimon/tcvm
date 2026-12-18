@@ -565,6 +565,17 @@ cold_stub!(
     crate::jit::helpers::jit_box_i64,
     "ldr x1, [sp, #24]"
 );
+cold_stub!(cold_mm, crate::jit::helpers::jit_mm, "ldr x1, [sp, #24]");
+cold_stub!(
+    cold_index_fn,
+    crate::jit::helpers::jit_index_fn,
+    "ldr x1, [sp, #24]"
+);
+cold_stub!(
+    cold_newindex_fn,
+    crate::jit::helpers::jit_newindex_fn,
+    "ldr x1, [sp, #24]"
+);
 cold_stub!(
     cold_index,
     crate::jit::helpers::jit_index,
@@ -579,6 +590,9 @@ pub(crate) fn cold_address(h: crate::jit::ir::ops::Helper) -> usize {
         H::Barrier => cold_barrier,
         H::BoxInt => cold_box_int,
         H::Index => cold_index,
+        H::Mm => cold_mm,
+        H::IndexFn => cold_index_fn,
+        H::NewIndexFn => cold_newindex_fn,
         H::FMod
         | H::Sin
         | H::Cos
@@ -610,9 +624,6 @@ pub(crate) fn cold_address(h: crate::jit::ir::ops::Helper) -> usize {
         | H::TforIpairs
         | H::TopArgs
         | H::VarargAll
-        | H::Mm
-        | H::IndexFn
-        | H::NewIndexFn
         | H::GetStr
         | H::SetStr
         | H::NewIndex

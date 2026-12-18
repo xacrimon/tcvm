@@ -672,7 +672,9 @@ ops! {
     // must emit it again against the clone.
     Proved      Both SetArm (B1 No Any)       Pass     MeetC  No        [] [] [PLAIN];
     Deopt       Both Tag    (Fs No No)        None     Rep    No        [] [] [EXITS TERMINATOR PLAIN];
-    LazyExit    Both No     (Fs No No)        None     Rep    No        [] [] [EXITS PINNED PLAIN];
+    // `b` 1: kept though no call was emitted since the last one (the
+    // other arm of a fork behind one).
+    LazyExit    Both No     (Fs Imm No)       None     Rep    No        [] [] [EXITS PINNED PLAIN];
     FrameState  Both Exit   (Entries Len OptFs) None     Rep    No        [] [] [];
 
     // Control. A parameter's inputs are in its block's predecessor order.
