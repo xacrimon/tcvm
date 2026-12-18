@@ -35,6 +35,9 @@ struct Direct {
     callee: u32,
     at: Label,
     stub: Label,
+    /// A tail call's branch: no return address, and the stub every one
+    /// shares (`abi::known_tail_miss`).
+    tail: bool,
 }
 
 struct Em<'a> {
@@ -52,6 +55,7 @@ struct Em<'a> {
     /// the branch and its edge, and where the stub goes on to.
     stubs: Vec<(Label, usize, usize, Label)>,
     direct: Vec<Direct>,
+    tail_stub: Label,
     /// Each lazy exit's patch point and exit (`MOp::LazyExit`).
     lazy: Vec<(Label, u32)>,
     rt: u64,
@@ -103,6 +107,7 @@ pub(crate) fn emit(
         frame: ((FRAME_SPILLS + 8 * out.num_spillslots) as u32).next_multiple_of(16),
         stubs: Vec::new(),
         direct: Vec::new(),
+        tail_stub: a.new_label(),
         lazy: Vec::new(),
         rt,
         v: &s.vcode,
@@ -190,9 +195,16 @@ pub(crate) fn emit(
     // A direct call without an entry to call (`abi::known_miss`, x16 the
     // region and the site's index): the sites go by return address, as the
     // calls were laid out.
-    if !em.direct.is_empty() {
+    if em.direct.iter().any(|d| d.tail) {
+        em.a.bind(em.tail_stub);
+        em.a.b_far(addr!(abi::known_tail_miss));
+    }
+    if em.direct.iter().any(|d| !d.tail) {
         let miss = em.a.new_label();
         for k in 0..em.direct.len() {
+            if em.direct[k].tail {
+                continue;
+            }
             let (inst, stub) = (em.direct[k].inst, em.direct[k].stub);
             let site = returns.iter().position(|r| r.0 == inst);
             let site = site.unwrap_or_else(|| bug!("a direct call without its return address"));
@@ -426,8 +438,9 @@ impl<'a> Em<'a> {
             self.a.str(Gpr(k as u8), BASE, 8 * k as i32);
         }
         self.a.mov_imm(INSN, f.params as u64);
+        // A tail call may have brought it here in a dispatch-entered frame.
         self.a.bind(e.miss);
-        self.a.b_far(addr!(abi::call_miss));
+        self.a.b_far(addr!(abi::direct_miss));
     }
 
     fn allocs(&self, i: usize) -> &[Allocation] {

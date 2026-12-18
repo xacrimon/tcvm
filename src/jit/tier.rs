@@ -26,14 +26,6 @@ pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::
 handler! {
     bind(insn, pc, base, rt, closure, thread, nret, values);
 
-    /// A missed call's level (`abi::call_miss`): `pc` the header, `insn` the
-    /// count, `base` the callee's, which the level's record keeps for the
-    /// return. `enter` takes the caller's, from header word 2.
-    slow fn jit_enter {
-        base = unsafe { *(pc as *const *mut Value<'gc>).add(2) };
-        tail!(crate::vm::ops::call::enter)
-    }
-
     /// A compiled function entry: tail into its region, unless the native stack
     /// is past its budget: the function runs interpreted, which takes no native
     /// stack.
@@ -589,7 +581,7 @@ fn set_fast<'gc>(
     st: &mut JitState<'gc>,
     region: Option<&Region<'gc>>,
 ) {
-    (proto.jit_fast).set(region.map_or(0, |r| r.fast_entry as usize));
+    (proto.jit_fast).set(region.map_or_else(tail_miss, |r| r.fast_entry as usize));
     st.reg_entry = region.map_or(0, |r| r.reg_entry as usize);
     let entry = st.reg_entry;
     (st.callers).retain(|&(r, at, stub)| match r.upgrade(ctx.mutation()) {
@@ -619,31 +611,34 @@ pub(crate) fn add_caller<'gc>(
     }
 }
 
-/// Where a direct tail call branches while its callee has no fast entry.
+/// A prototype's fast entry while it has no region: on in a level.
 pub(crate) fn tail_miss() -> usize {
     crate::jit::backend::target::abi::direct_miss as *const () as usize
 }
 
-/// A fast call whose callee's entry checks failed (`abi::call_miss`), its
-/// return address `ra` and `BASE` the callee's `base`: the header made the
-/// level's call of it (`jit_enter`), word 0 the callee value again and words
-/// 1 to 3 the continuation back to `ra`, the caller's base and the pc after
-/// the call.
-pub(crate) extern "C" fn jit_call_miss(ra: usize, base: *mut u64) {
-    // SAFETY: a fast call's return address lies in its region's code.
-    let region = unsafe { &*crate::jit::region::Region::of_return(ra) };
-    let (site, _) = region.site(ra).expect("a fast call's site");
-    // SAFETY: the header's four words are below the callee's base.
+/// Write the caller words of the header below `base`, the first frame of
+/// the level a missed fast call started (`abi::call_miss`): the caller's base
+/// and the pc after the call, by the site its return address names. Only
+/// `enter`'s paths that publish the caller read them
+/// (`vm::ops::call::jit_enter`).
+///
+/// # Safety
+/// The thread's innermost level is that one, nothing laid out at `base` yet.
+pub(crate) unsafe fn fill_caller(ts: &crate::env::thread::ThreadState<'_>, base: *mut Value<'_>) {
     unsafe {
-        let h = base.sub(frame::HDR);
-        let cell = h.read() & frame::PTR_MASK;
-        h.write(cell | crate::env::value::FUNCTION_BITS);
-        let ret = crate::jit::backend::target::abi::ret_to_native;
-        h.add(1).write(crate::vm::abi::handler_bits(ret));
+        let ra = (*(ts.record as *const crate::vm::stack::EntryRecord)).lr;
+        let region = &*crate::jit::region::Region::of_return(ra);
+        let (site, _) = region.site(ra).expect("a fast call's site");
+        let h = base.sub(frame::HDR).cast::<u64>();
         h.add(2)
             .write(base.sub(frame::HDR + site.hdr as usize) as u64);
         h.add(3).write(site.pc_after);
     }
+}
+
+/// Count a call that went on in a level for want of an entry or of room.
+pub(crate) fn note_call_miss(ctx: Context<'_>) {
+    stat(ctx, || "jit call miss".into());
 }
 
 fn write_code(closure: LuaFn<'_>, at: u32, word: Instruction) {

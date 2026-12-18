@@ -170,6 +170,7 @@ impl Em<'_> {
                     callee: imm,
                     at,
                     stub,
+                    tail: false,
                 });
             }
             MOp::CallLevel => self.a.bl_far(abi::level_call as *const () as usize),
@@ -181,6 +182,27 @@ impl Em<'_> {
                 self.a.ldp(FP, LR, SP, 0);
                 self.a.add_imm(asm::Sz::X, SP, SP, self.frame as u64);
                 self.a.ret();
+            }
+            // The callee returns to this frame's caller.
+            MOp::TailEntry => {
+                self.a.ldp(FP, LR, SP, 0);
+                self.a.add_imm(asm::Sz::X, SP, SP, self.frame as u64);
+                self.a.br(self.r(i, 0));
+            }
+            // To the tail stub until `compile` registers the call.
+            MOp::TailDirect => {
+                self.a.ldp(FP, LR, SP, 0);
+                self.a.add_imm(asm::Sz::X, SP, SP, self.frame as u64);
+                let at = self.a.new_label();
+                self.a.bind(at);
+                self.a.b(self.tail_stub);
+                self.direct.push(Direct {
+                    inst: i,
+                    callee: imm,
+                    at,
+                    stub: self.tail_stub,
+                    tail: true,
+                });
             }
         }
     }

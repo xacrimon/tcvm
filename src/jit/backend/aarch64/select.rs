@@ -647,6 +647,25 @@ impl Sel<'_> {
                 let (first, n, at) = (self.reg(a), self.reg(b), self.reg(Val(i.c)));
                 self.op(MOp::Ret, Sz::X, &[first, n, at]);
             }
+            TailEntry => {
+                let (entry, n) = (self.reg(a), self.reg(b));
+                self.op(MOp::TailEntry, Sz::X, &[entry, n]);
+            }
+            TailDirect => {
+                let Known::Lua(k) = self.sites.calls[i.aux as usize].known else {
+                    bug!("a direct tail call of no known function");
+                };
+                let at = self.out.direct.len() as u32;
+                self.out.direct.push(k.index);
+                let start = self.out.vcode.pool.len() as u32;
+                let g = self.g;
+                for &x in g.run(i.a, i.b) {
+                    let x = self.reg(Val(x));
+                    self.out.vcode.pool.push(x.vreg() as u32);
+                }
+                let len = self.out.vcode.pool.len() as u32 - start;
+                self.push(MOp::TailDirect, Sz::X, Cond::Eq, &[], &[at, start, len]);
+            }
             // Defined by its call.
             Result => {}
             CallEntry | CallDirect | CallLevel => self.call(v),

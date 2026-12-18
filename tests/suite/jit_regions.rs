@@ -5805,7 +5805,8 @@ fn natives_raise_and_call_back_from_compiled_code() {
     assert_eq!(result(src, false), want);
     let stats = compiles_hot(src, false, 2, 2);
     if JIT {
-        assert_eq!(count(&stats, "jit compiled FUNC"), 3, "{stats}");
+        // `bad`, a native in tail position, with them.
+        assert_eq!(count(&stats, "jit compiled FUNC"), 4, "{stats}");
     }
 }
 
@@ -7716,4 +7717,167 @@ fn an_exit_writes_no_register() {
           return tostring(s)"##,
         "36100",
     );
+}
+
+/// A tail call gives the frame to its callee: a known one at its register
+/// entry (itself, another, nine parameters, fewer arguments than
+/// parameters), an unknown one at its fast entry, each first met without an
+/// entry; from a compiled caller, from a frame dispatch entered and in a
+/// coroutine's body; and a million deep in one frame.
+#[test]
+fn tail_calls_take_the_frame() {
+    let src = "local function sum(n, acc) if n == 0 then return acc end return sum(n - 1, acc + n) end
+        local odd
+        local function even(n) if n == 0 then return true end return odd(n - 1) end
+        odd = function(n) if n == 0 then return false end return even(n - 1) end
+        local function nine(a, b, c, d, e, f, g, h, i, n)
+          if n == 0 then return a + 2 * i end
+          return nine(b, c, d, e, f, g, h, i, a, n - 1)
+        end
+        local function few(n, a, b) if n == 0 then return a, b end return few(n - 1, a) end
+        local fns = {function(x) return x + 1 end, function(x) return x * 2 end}
+        local function poly(i, x) return fns[i](x) end
+        local s = 0
+        for i = 1, 300 do
+          local a, b = few(3, i, i)
+          s = s + sum(50, 0) + (even(i) and 1 or 0) + nine(1, 2, 3, 4, 5, 6, 7, 8, 9, i % 11) + a + (b == nil and 1 or 0)
+          s = s + poly(1 + i % 2, i)
+        end
+        local co = coroutine.wrap(function(n) return sum(n, 0) end)
+        return s .. ' ' .. sum(1000000, 0) .. ' ' .. tostring(even(1000001)) .. ' ' .. co(50)";
+    let want = "500187 500000500000 false 1275";
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit unsupported TAILCALL"), 0, "{stats}");
+        assert_eq!(result_under_gc_stress(src), want);
+    }
+}
+
+/// A native in tail position is called and its results returned, an error
+/// of its own located as the interpreter locates it.
+#[test]
+fn natives_in_tail_position() {
+    let src = "local mt = {}
+        local function new(v) return setmetatable({v = v}, mt) end
+        local function fl(x) return math.floor(x) end
+        local function chk(x) return assert(x > 0 and x, 'neg') end
+        local function guard(x) return pcall(chk, x) end
+        local s, msgs = 0, {}
+        for i = 1, 300 do
+          s = s + new(i).v + fl(i + 0.5)
+          local ok, e = guard(i % 100 - 1)
+          if ok then s = s + e else msgs[#msgs + 1] = e end
+        end
+        return s .. ' ' .. table.concat(msgs, '|')";
+    let want = "104853 c:4: neg|c:4: neg|c:4: neg|c:4: neg|c:4: neg|c:4: neg";
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit unsupported TAILCALL"), 0, "{stats}");
+        assert_eq!(result_under_gc_stress(src), want);
+    }
+}
+
+/// A tail call whose last argument is a call's results: they are moved
+/// down from where they landed, none of them included.
+#[test]
+fn tail_calls_with_arguments_up_to_top() {
+    let src = "local function two(x) return x, x + 1 end
+        local function none() end
+        local function add3(a, b, c) return (a or 0) + (b or 0) + (c or 0) end
+        local function top(n) if n > 100 then return add3(n, two(n)) end return top(n + 1) end
+        local function topn() return add3(none()) end
+        local function wide(n) return add3(1, 2, two(n)) end
+        local s = 0
+        for i = 1, 300 do s = s + top(i % 7) + topn() + wide(i) end
+        return tostring(s)";
+    let want = "137250";
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit unsupported TAILCALL"), 0, "{stats}");
+        assert_eq!(result_under_gc_stress(src), want);
+    }
+}
+
+/// A tail call closes the frame's cells first, and drops the mark a
+/// closed `<close>` scope or a generic `for` left in its header.
+#[test]
+fn tail_calls_close_the_frame() {
+    let src = "local function cap(n)
+          local x = n
+          local f = function() x = x + 1 return x end
+          if n > 3 then return cap(n - 1) end
+          return f() + x
+        end
+        local function tbc(n)
+          do local c <close> = nil end
+          for k in pairs({}) do end
+          if n > 0 then return tbc(n - 1) end
+          return 7
+        end
+        local s = 0
+        for i = 1, 300 do s = s + cap(10) + tbc(3) end
+        return tostring(s)";
+    let want = "4500";
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit unsupported TAILCALL"), 0, "{stats}");
+        assert_eq!(result_under_gc_stress(src), want);
+    }
+}
+
+/// A tail callee's entry finds its window past the committed stack after
+/// the caller's frame is gone: the call goes on in a level, back to a
+/// compiled caller or through the frame's own continuation.
+#[test]
+fn tail_callee_entry_checks_fail_in_the_callers_place() {
+    let src = "local function wide(n)
+          local a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20 = n
+          local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18, b19, b20 = n
+          return a1 + b1
+        end
+        local function t(n) return wide(n) end
+        local function deep(n) if n == 0 then return t(1) end return 1 + deep(n - 1) end
+        local s = 0
+        for d = 1, 400 do s = s + deep(d) end
+        local co = coroutine.wrap(function() local s = 0 for d = 1, 400 do s = s + deep(d) end return s end)
+        return s .. ' ' .. co()";
+    let want = "81000 81000";
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert_eq!(count(&stats, "jit unsupported TAILCALL"), 0, "{stats}");
+        assert_eq!(result_under_gc_stress(src), want);
+        assert_eq!(result_on_small_stacks(src), want);
+    }
+}
+
+/// Calls that go on in a level from a compiled caller (`abi::call_miss`):
+/// callees that never have an entry, one given fewer arguments than it has
+/// parameters, a vararg one, and an error raised under one, located at the
+/// compiled caller by its call site.
+#[test]
+fn missed_calls_go_on_in_a_level() {
+    let src = "local fns = {
+          function(x) for _ in pairs({}) do end if x % 100 == 0 then error('bad ' .. x, 2) end return x end,
+          function(x, y) for _ in pairs({}) do end return y == nil and x + 1 or 0 end,
+          function(x, ...) for _ in pairs({}) do end return x + select('#', ...) end,
+        }
+        local function run(i) local r = fns[1 + i % 3](i) return r end
+        local acc, msgs = 0, {}
+        for i = 1, 300 do
+          local ok, e = pcall(run, i)
+          if ok then acc = acc + e else msgs[#msgs + 1] = e end
+        end
+        return acc .. ' ' .. table.concat(msgs, '|')";
+    let want = "44950 c:6: bad 300";
+    assert_eq!(result(src, false), want);
+    let stats = compiles_hot(src, false, 2, 2);
+    if JIT {
+        assert!(count(&stats, "jit call miss") >= 150, "{stats}");
+        assert_eq!(result_under_gc_stress(src), want);
+    }
 }

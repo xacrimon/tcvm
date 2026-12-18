@@ -16,11 +16,11 @@ const OPS_BOTH: &str = "\
     UnboxF64 UnboxPtr Guard GuardNot Proved Deopt LazyExit FrameState \
     Param Jump Br Ret CallHelper Result";
 const OPS_HIGH: &str = "\
-    Call CheckType IsType BoxI64 UnboxI64 ToF64 DivFloor ModFloor LuaShl LuaShr \
+    Call TailCall CheckType IsType BoxI64 UnboxI64 ToF64 DivFloor ModFloor LuaShl LuaShr \
     FToIExact FToLExact LToI AbsOvf FIDiv FMod Barrier NewTable NewClosure GcCheck Arith Unm Compare Truthy \
     GetIndex SetIndex GetField SetField Concat Len ForStart ForStep ForLimit ForSkip \
     ForMore ForNext";
-const OPS_LOW: &str = "CallEntry CallDirect CallLevel";
+const OPS_LOW: &str = "CallEntry CallDirect CallLevel TailEntry TailDirect";
 
 #[test]
 fn ir_ops_are_the_listed_ones() {
@@ -61,14 +61,14 @@ mod aarch64 {
     /// instruction; everything else is one instruction, or one of
     /// selection's and the encoder's agreed cases (the region entries, exit
     /// and site stubs, veneers).
-    const PSEUDO: &str = "Entry LazyExit Ret";
+    const PSEUDO: &str = "Entry LazyExit Ret TailEntry TailDirect";
     const MOP_LIST: &str = "\
         Entry MovImm MovWide FImm LdrSlot StrSlot Ldr Str LdrIdx StrIdx LdrbIdx MovBase \
         MovThread Uxtw Cset Csel AndRR EorRR SdivRR Sxtw NegR MvnR NegsR FNeg Frintm \
         OrrRR AndImm AndWide OrrImm OrrWide TstImm TstWide AddRR SubRR MulRR \
         AddImm SubImm AddsRR SubsRR AddsImm SubsImm CmpRR CmpImm CmnImm CmpSxtw \
         Fcmp LslRR LsrRR AsrRR LslImm LsrImm AsrImm Smull Scvtf Fcvtzs FmovToGpr FmovFromGpr FAdd FSub \
-        FMul FDiv B BCond BCondExit BExit LazyExit Call CallCold CallEntry CallDirect CallLevel AddBase SubBase Ret";
+        FMul FDiv B BCond BCondExit BExit LazyExit Call CallCold CallEntry CallDirect CallLevel AddBase SubBase Ret TailEntry TailDirect";
 
     #[test]
     fn machine_opcodes_are_the_listed_ones() {
@@ -120,7 +120,8 @@ mod aarch64 {
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .filter(|w| is_register(w));
             for w in made.chain(named) {
-                let frame = matches!(arm, "Entry" | "Ret") && FRAME.contains(&w);
+                let frame = matches!(arm, "Entry" | "Ret" | "TailEntry" | "TailDirect")
+                    && FRAME.contains(&w);
                 if !PINNED.contains(&w) && !frame && !found.contains(&(arm, w)) {
                     found.push((arm, w));
                 }

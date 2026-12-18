@@ -527,6 +527,136 @@ impl<'gc> Builder<'_, 'gc> {
         }
     }
 
+    /// `return R[a](R[a+4], ...)`. Every test that can fail comes first,
+    /// leaving to the interpreter's `TAILCALL`; then the frame's cells are
+    /// closed, and the callee takes the frame's place (`Op::TailCall`). A
+    /// native is called and its results returned.
+    fn tail_call(&mut self, i: Instruction) {
+        let (a, b) = (i.a(), i.b());
+        // A vararg function's frame is not where its caller put it.
+        if self.proto.is_vararg {
+            return self.deopt(ExitTag::Leave);
+        }
+        let v = self.reg(a);
+        let (callee, known) = match self.constant_callee(v) {
+            Some(known) => (v, known),
+            None => self.known_callee(v),
+        };
+        if callee != v {
+            self.set(a, callee);
+        }
+        let end = match b {
+            0 => match self.open_top.take() {
+                Some(t) => t,
+                None => return self.deopt(ExitTag::Unsupported),
+            },
+            _ => a + 4 + (b - 1),
+        };
+        let state = self.state();
+        let callee = match known {
+            Known::Native(_) => return self.tail_native(i, callee, known),
+            Known::Lua(k) if k.vararg => return self.deopt(ExitTag::Leave),
+            Known::Lua(_) => callee,
+            Known::None => {
+                let f = self
+                    .e
+                    .check_type(callee, TypeSet::FUN, ExitTag::Leave, state);
+                let kind = self.e.load(Field::FnKind, f, 0);
+                let zero = self.e.k32(Rep::I32, 0);
+                let fixed = self.e.cmp(Op::Cmp, Cc::Eq, kind, zero);
+                let tag = ExitTag::Leave as u16;
+                (self.e).emit(Op::Guard, Rep::None, tag, fixed.0, state.0, u32::MAX);
+                callee
+            }
+        };
+        let Some(site) = self.e.sites.call(crate::jit::ir::sites::CallSite {
+            a,
+            b,
+            c: 0,
+            pc: self.pc,
+            known,
+        }) else {
+            return self.e.bail(Bail::TooLarge);
+        };
+        let args: Vec<u32> = (a + 4..end).map(|r| self.reg(r).0).collect();
+        self.close_all();
+        if self.e.cur.is_none() {
+            return;
+        }
+        let at = self.e.g.extra.len() as u32;
+        self.e.g.extra.push(callee.0);
+        self.e.g.extra.extend(args);
+        let n = self.e.g.extra.len() as u32 - at;
+        self.e.emit(Op::TailCall, Rep::None, site, at, n, state.0);
+    }
+
+    /// A native in tail position: the frame's cells closed first, as the
+    /// interpreter does, then the call, and its results returned from where
+    /// it left them.
+    fn tail_native(&mut self, i: Instruction, callee: Val, known: Known) {
+        let (a, b) = (i.a(), i.b());
+        if b == 0 {
+            return self.deopt(ExitTag::Leave);
+        }
+        let Some(site) = self.e.sites.call(crate::jit::ir::sites::CallSite {
+            a,
+            b,
+            c: 0,
+            pc: self.pc,
+            known,
+        }) else {
+            return self.e.bail(Bail::TooLarge);
+        };
+        let args: Vec<u32> = (a + 4..a + 4 + (b - 1)).map(|r| self.reg(r).0).collect();
+        self.close_all();
+        if self.e.cur.is_none() {
+            return;
+        }
+        // Nothing of the frame outlives the call.
+        let fs = (self.e).frame_state(self.pc, ExitKind::Before, Val::NONE, &[]);
+        let at = self.e.g.extra.len() as u32;
+        self.e.g.extra.push(callee.0);
+        self.e.g.extra.extend(args);
+        let n = self.e.g.extra.len() as u32 - at;
+        let v = self.e.emit(Op::Call, Rep::Val, site, at, n, fs.0);
+        let count = self.e.emit(Op::Result, Rep::I64, 1, v.0, 0, 0);
+        let at = self.e.emit(Op::Result, Rep::Ptr, 2, v.0, 0, 0);
+        self.e.emit(Op::Ret, Rep::None, 0, v.0, count.0, at.0);
+    }
+
+    /// Close every cell of the frame for a tail call, which also drops the
+    /// mark a closed `<close>` scope left: the header is the callee's next.
+    fn close_all(&mut self) {
+        let open = self.cfg.open_in[self.pc as usize];
+        let tbc = self
+            .cfg
+            .code
+            .iter()
+            .any(|w| matches!(w.op(), Bc::TBC | Bc::TFORPREP));
+        if open.iter().next().is_none() && !tbc {
+            return;
+        }
+        use crate::vm::frame::flag;
+        let base = self.e.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
+        let flags = self.e.load(Field::FrameFlags, base, 0);
+        let mask = self.e.k64(
+            Rep::I64,
+            flag::HAS_OPEN | if tbc { flag::HAS_TBC } else { 0 },
+        );
+        let set = self.e.op2(Op::And, Rep::I64, flags, mask);
+        let zero = self.e.k64(Rep::I64, 0);
+        let any = self.e.cmp(Op::Cmp, Cc::Ne, set, zero);
+        let mut on = self.e.new_join::<0>();
+        let arm = self.e.fork_or_leave(any, false, &mut on, []);
+        if self.e.arm(arm) {
+            self.store_open(0);
+            self.e
+                .call(Helper::Close, crate::jit::helpers::CLOSE_TAIL, &[]);
+            self.e.leave(&mut on, []);
+        }
+        self.e.join(on);
+    }
+
     /// Store the registers from `a` up a cell may be open on.
     fn store_open(&mut self, a: u8) {
         let open = self.cfg.open_in[self.pc as usize];
@@ -1255,6 +1385,7 @@ impl<'gc> Builder<'_, 'gc> {
                 self.e.emit(Op::Ret, Rep::None, 0, v.0, one.0, at.0);
             }
             CALL | CALL_R0 | CALL_R1 | CALLS | CALLS_R0 | CALLS_R1 => self.call(i),
+            TAILCALL => self.tail_call(i),
             FORPREP => self.forprep(pc, i, fall.unwrap(), jump.unwrap()),
             // A loop's kind is its form's, unless its site or its `FORPREP`'s
             // saw the other since (a compiled float loop that met integers

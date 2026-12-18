@@ -268,6 +268,9 @@ pub(crate) fn verify(g: &Graph, lowered: bool) -> Result<(), String> {
             | Op::CallEntry
             | Op::CallDirect
             | Op::CallLevel
+            | Op::TailCall
+            | Op::TailEntry
+            | Op::TailDirect
             | Op::Result
             | Op::CheckType
             | Op::IsType

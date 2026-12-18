@@ -329,7 +329,7 @@ impl CodeBlock {
     pub(crate) fn patch_call(&self, off: usize, target: usize) {
         let at = self.rx() as usize + off;
         let target = branch_target(at, target).expect("a branch target out of reach");
-        self.patch(off, |b| *b = tcode::call(at, target));
+        self.patch(off, |b| tcode::retarget(b, at, target));
     }
 
     /// Overwrite the patch point at byte `off` with a jump to byte `to` of

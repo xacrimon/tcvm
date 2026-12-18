@@ -578,6 +578,7 @@ impl Emitter {
             Op::Compare => self.compare_rewrite(&i),
             Op::Barrier => self.barrier_rewrite(&i),
             Op::Call => self.call_rewrite(&i),
+            Op::TailCall => self.tail_rewrite(&i),
             Op::BoxI64 => self.box_rewrite(&i),
             Op::UnboxI64 => self.unbox_rewrite(&i),
             Op::ToF64 => self.float_rewrite(&i),
@@ -673,6 +674,8 @@ impl Emitter {
             | Op::CallEntry
             | Op::CallDirect
             | Op::CallLevel
+            | Op::TailEntry
+            | Op::TailDirect
             | Op::Result => self.append(i),
         }
     }
@@ -850,6 +853,9 @@ impl Emitter {
             | Op::CallEntry
             | Op::CallDirect
             | Op::CallLevel
+            | Op::TailCall
+            | Op::TailEntry
+            | Op::TailDirect
             | Op::Result
             | Op::IsType
             | Op::BoxI64

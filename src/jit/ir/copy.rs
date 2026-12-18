@@ -341,6 +341,25 @@ impl Copy {
                         let n = self.scratch.len() as u32;
                         e.lower(Op::Call, Rep::Val, i.aux, at, n, self.map[i.c as usize].0)
                     }
+                    Op::TailCall => {
+                        self.scratch.clear();
+                        for &x in g.run(i.a, i.b) {
+                            let v = self.map[x as usize];
+                            let v = Copy::convert(e, v, Rep::Val, TypeSet::ANY, Val::NONE);
+                            self.scratch.push(v);
+                        }
+                        let at = e.g.extra.len() as u32;
+                        e.g.extra.extend(self.scratch.iter().map(|v| v.0));
+                        let n = self.scratch.len() as u32;
+                        e.lower(
+                            Op::TailCall,
+                            Rep::None,
+                            i.aux,
+                            at,
+                            n,
+                            self.map[i.c as usize].0,
+                        )
+                    }
                     // Of a call's rewrite, what it gave (`Emitter::results`).
                     Op::Result if g.op(Val(i.a)) == Op::Call => {
                         let first = self.map[i.a as usize];

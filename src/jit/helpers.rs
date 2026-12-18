@@ -314,6 +314,10 @@ pub(crate) extern "C" fn jit_open_upval(
     unsafe { std::mem::transmute::<Upvalue<'static>, *const ()>(cell) }
 }
 
+/// `jit_close`'s operand for a tail call: every cell of the frame, and the
+/// to-be-closed mark with them.
+pub(crate) const CLOSE_TAIL: u32 = 256;
+
 /// Close the frame's open upvalues from `R[a]` up, and clear its flag once it
 /// has none, so that a later scope's end costs the flag's test.
 pub(crate) extern "C" fn jit_close(
@@ -325,7 +329,8 @@ pub(crate) extern "C" fn jit_close(
     let ctx = unsafe { Context::from_state(rt) };
     let ts = unsafe { &mut *thread };
     let bottom = ts.slot_index(base);
-    let level = bottom + a as usize;
+    let tail = a as u32 == CLOSE_TAIL;
+    let level = bottom + if tail { 0 } else { a as usize };
     #[cfg(feature = "tcvm-dev")]
     assert!(
         !has_tbc_from(ts, level),
@@ -334,6 +339,9 @@ pub(crate) extern "C" fn jit_close(
     close_upvalues(ctx.mutation(), ts, level);
     if !has_open_from(ts, bottom) {
         unsafe { frame::clear_flags(base, frame::flag::HAS_OPEN) };
+    }
+    if tail {
+        unsafe { frame::clear_flags(base, frame::flag::HAS_TBC) };
     }
 }
 

@@ -395,29 +395,30 @@ handler! {
         tail!(enter, pc = ts.slot_ptr(hdr) as *const Instruction, insn = insn)
     }
 
-    /// A compiled tail call's callee in the frame it reuses (`direct_miss`):
-    /// `pc` is the header, complete, whose word 0 keeps the frame's vararg
-    /// count. The callee is a Lua function that is not vararg, its
-    /// parameters filled in.
+    /// A missed fast call's level (`abi::call_miss`): `pc` the header, word
+    /// 0 the callee and word 1 the level's continuation, `insn` the count,
+    /// `base` the callee's. A Lua function whose arguments and window are
+    /// there starts at once. Words 2 and 3 are written only for `enter`,
+    /// whose other paths publish the caller: the walk finds the caller of a
+    /// level's first frame in the level's record, and the tracer clears them.
     #[cfg(jit)]
-    slow fn enter_tail {
-        let nb = unsafe { (pc as *mut Value<'gc>).add(HDR) };
-        let callee = unsafe { frame::closure(nb) };
-        base = nb;
-        pc = callee.code;
-        if crate::utils::hint::unlikely(
-            unsafe { nb.add(callee.max_stack_size as usize) }.cast_const() > thread!().stack_end,
-        ) {
-            let ts = thread!();
-            let end = ts.slot_index(nb) + callee.max_stack_size as usize;
-            if !ts.ensure_frame_slots(end) {
-                // The caller's frame is gone: raised at the callee's start.
-                pc = unsafe { pc.add(1) };
-                raise!(OpError::StackOverflow)
-            }
+    slow fn jit_enter {
+        crate::jit::note_call_miss(rt);
+        let hdr = pc as *mut Value<'gc>;
+        let v: Value<'gc> = unsafe { hdr.read() };
+        if let Some(f) = v.get_function()
+            && let FunctionKind::Lua(p) = f.inner().as_ref()
+            && insn.as_nret() >= p.fixed_arity as usize
+            && unsafe { base.add(p.max_stack_size as usize) }.cast_const() <= thread!().stack_end
+        {
+            let callee = unsafe { LuaFn::from_function_unchecked(f) };
+            unsafe { hdr.cast::<u64>().write(lua_func_word(callee, 0)) };
+            set_closure!(callee);
+            start!(pc, rt, callee)
         }
-        set_closure!(callee);
-        start!(pc, rt, callee)
+        unsafe { crate::jit::fill_caller(thread!(), base) };
+        base = unsafe { *(pc as *const *mut Value<'gc>).add(2) };
+        tail!(enter)
     }
 
     /// A direct call's callee without a compiled entry (`abi::known_miss`):
@@ -432,7 +433,7 @@ handler! {
         ) {
             // `enter` grows the stack or raises, with a function in word 0.
             unsafe { (pc as *mut Value<'gc>).write(Value::function(callee.function())) };
-            tail!(crate::jit::jit_enter)
+            tail!(jit_enter)
         }
         set_closure!(callee);
         base = nb;

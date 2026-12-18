@@ -699,6 +699,16 @@ ops! {
     // The call through a level of the header written at address `b`, `a`
     // arguments, the header at slot `aux`: any callee.
     CallLevel   L    Slot   (I64 W64 Fs)      Val      Rep    No        [ALL] [ALL] [CALLS HOMES];
+    // A tail call (`aux` its record): `a..` the callee, then the arguments.
+    // The builder made every test that can fail and closed the frame's
+    // cells; the callee is a Lua function of fixed arity. `c` is the state
+    // before it, for the loop that moves arguments given up to `top`.
+    TailCall    H    Site   (Vals Len Fs)     None     Rep    No        [ALL] [ALL] [EXITS TERMINATOR];
+    // The frame's place given to the callee whose fast entry is `a`, its
+    // `b` arguments in the frame's slots; and to a known callee at its
+    // register entry, the operands its first parameters (`aux` its record).
+    TailEntry   L    No     (Ptr I64 No)      None     Rep    No        [SLOT] [] [TERMINATOR];
+    TailDirect  L    Site   (Vals Len No)     None     Rep    No        [SLOT] [] [TERMINATOR];
     // Of call `a`: its result count (`aux` 1, `I64`) or the pointer to its
     // results (2, `Ptr`), past which the second and later are.
     Result      Both Nth    (Val No No)       Some     Rep    No        [] [] [PINNED];

@@ -38,6 +38,8 @@ pub(crate) const CLOSURE: Gpr = Gpr(24);
 /// Where a level's record keeps the runtime (its x23), from the record.
 pub(crate) const RT_OF_LEVEL: usize = crate::vm::stack::rec::X + 8;
 const PTR_MASK: u64 = (1 << 48) - 1;
+// `direct_miss` makes a function value with one `movz`.
+const _: () = assert!(crate::env::value::FUNCTION_BITS & PTR_MASK == 0);
 /// The handler slots loaded at every tail-out.
 pub(crate) const INSN: Gpr = Gpr(20);
 pub(crate) const PC: Gpr = Gpr(21);
@@ -311,60 +313,103 @@ pub(crate) unsafe extern "C" fn level_return() {
     )
 }
 
-/// Where a fast entry's failed checks go, and a direct tail call while its
-/// callee's prototype has no fast entry (`jit::tail_miss`). A tail call
-/// from a frame dispatch entered has its landing for a return address:
-/// `enter_tail` runs the callee in the frame the tail call left, in the
-/// level. Otherwise on to the caller's slow path.
+/// Where an entry's failed checks go, and what a prototype without a region
+/// has for its fast entry (`jit::tail_miss`): `BASE` the callee's, its
+/// arguments in its slots and their count in x20, nothing laid out. A tail
+/// call from a frame dispatch entered has its landing for a return address,
+/// and the frame's header, the callee's now, has the interpreter's
+/// continuation: `enter` runs the call from it in the level. Otherwise on to
+/// the caller's slow path.
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn direct_miss() {
     core::arch::naked_asm!(
-        "ldr x17, [x25, #{record}]",
-        "ldr x17, [x17, #{rt_of_level}]",
-        "ldr x17, [x17, #{level_land}]",
+        "ldr x23, [x25, #{record}]",
+        "ldr x23, [x23, #{rt_of_level}]",
+        "ldr x17, [x23, #{level_land}]",
         "cmp x30, x17",
         "b.eq 1f",
         "b {call_miss}",
         "1:",
+        // Word 0 a function value again, `BASE` the caller's (word 2).
         "sub x21, x22, #32",
-        "ldr x23, [x25, #{record}]",
-        "ldr x23, [x23, #{rt_of_level}]",
+        "ldr x9, [x21]",
+        "and x9, x9, #{ptr_mask}",
+        "movz x10, #{fn_hi}, lsl #48",
+        "orr x9, x9, x10",
+        "str x9, [x21]",
+        "ldr x22, [x21, #16]",
         "ldr x30, [x23, #{level_ret}]",
         "b {enter}",
         record = const crate::jit::layout::RECORD,
         rt_of_level = const RT_OF_LEVEL,
         level_land = const crate::jit::layout::LEVEL_LAND,
         level_ret = const crate::jit::layout::LEVEL_RET,
+        ptr_mask = const PTR_MASK,
+        fn_hi = const crate::env::value::FUNCTION_BITS >> 48,
         call_miss = sym call_miss,
-        enter = sym crate::vm::ops::call::enter_tail,
+        enter = sym crate::vm::ops::call::enter,
     )
 }
 
-/// A fast callee's entry checks failed before its frame opened, x30 the
-/// call's return address, `BASE` the callee's and the count in x20: the call
-/// goes on in a level, `jit_call_miss` having made the header the level's,
-/// running `jit_enter` and returning to the call's return address with
-/// `BASE` the callee's again, as a compiled callee's `ret` would.
+/// A direct tail call whose callee has no register entry (the region's tail
+/// stub): `BASE` the callee's, word 0 its cell, its first parameters in their
+/// registers and the rest in their slots. They go to their slots, and the call
+/// on as a fast entry's miss with every parameter given.
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn known_tail_miss() {
+    core::arch::naked_asm!(
+        "ldur x9, [x22, #-32]",
+        "and x9, x9, #{ptr_mask}",
+        "ldrb w20, [x9, #{params}]",
+        "cmp w20, #{regs}",
+        "mov w10, #{regs}",
+        "csel w10, w20, w10, lo",
+        "adr x11, 1f",
+        "sub x11, x11, x10, lsl #2",
+        "br x11",
+        "str x7, [x22, #56]",
+        "str x6, [x22, #48]",
+        "str x5, [x22, #40]",
+        "str x4, [x22, #32]",
+        "str x3, [x22, #24]",
+        "str x2, [x22, #16]",
+        "str x1, [x22, #8]",
+        "str x0, [x22]",
+        "1:",
+        "b {direct_miss}",
+        params = const crate::jit::layout::FN_NUM_PARAMS,
+        regs = const REG_ARGS,
+        ptr_mask = const PTR_MASK,
+        direct_miss = sym direct_miss,
+    )
+}
+
+/// A fast call that cannot go on at its callee's entry, before anything is
+/// laid out: x30 the call's return address, `BASE` the callee's and the count
+/// in x20. The header becomes a level's (word 0 the callee value again, word
+/// 1 the level's continuation), which runs `jit_enter` and returns to the
+/// call's return address with `BASE` the callee's again, as a compiled
+/// callee's `ret` would.
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn call_miss() {
     core::arch::naked_asm!(
-        "stp x29, x30, [sp, #-32]!",
-        "mov x29, sp",
-        "stp x20, x22, [sp, #16]",
-        "mov x0, x30",
-        "mov x1, x22",
-        "bl {target}",
-        "ldp x20, x22, [sp, #16]",
-        "ldp x29, x30, [sp], #32",
-        "sub x21, x22, #32",
-        "mov x17, x22",
         "ldr x23, [x25, #{record}]",
         "ldr x23, [x23, #{rt_of_level}]",
+        "sub x21, x22, #32",
+        "ldr x9, [x21]",
+        "and x9, x9, #{ptr_mask}",
+        "movz x10, #{fn_hi}, lsl #48",
+        "orr x9, x9, x10",
+        "ldr x10, [x23, #{ret}]",
+        "stp x9, x10, [x21]",
+        "mov x17, x22",
         "ldr x16, [x23, #{jit_enter}]",
         "b {jit_level}",
-        target = sym crate::jit::jit_call_miss,
         record = const crate::jit::layout::RECORD,
         rt_of_level = const RT_OF_LEVEL,
+        ptr_mask = const PTR_MASK,
+        fn_hi = const crate::env::value::FUNCTION_BITS >> 48,
+        ret = const crate::jit::layout::RET_BITS,
         jit_enter = const crate::jit::layout::JIT_ENTER,
         jit_level = sym jit_level,
     )
@@ -379,6 +424,7 @@ pub(crate) unsafe extern "C" fn call_miss() {
 pub(crate) unsafe extern "C" fn known_miss() {
     core::arch::naked_asm!(
         "ldur x9, [x22, #-32]",
+        "and x9, x9, #{ptr_mask}",
         "ldrb w20, [x9, #{params}]",
         "cmp w20, #{regs}",
         "mov w10, #{regs}",

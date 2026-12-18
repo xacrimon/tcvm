@@ -235,7 +235,7 @@ impl JitRuntime {
             level_land: crate::vm::stack::level_land(),
             jump_target: Cell::new(0),
             enter: crate::vm::ops::call::enter as *const () as usize,
-            jit_enter: crate::jit::jit_enter as *const () as usize,
+            jit_enter: crate::vm::ops::call::jit_enter as *const () as usize,
             native_act: crate::vm::native::native_act as *const () as usize,
             jit_enter_known: crate::vm::ops::call::jit_enter_known as *const () as usize,
             ret_bits: crate::vm::stack::ret_to_native_bits(),

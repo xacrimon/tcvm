@@ -420,6 +420,9 @@ impl Analysis {
                 | Op::CallEntry
                 | Op::CallDirect
                 | Op::CallLevel
+                | Op::TailCall
+                | Op::TailEntry
+                | Op::TailDirect
                 | Op::Result
                 | Op::IsType
                 | Op::BoxI64
@@ -587,6 +590,9 @@ impl Analysis {
                         | Op::CallEntry
                         | Op::CallDirect
                         | Op::CallLevel
+                        | Op::TailCall
+                        | Op::TailEntry
+                        | Op::TailDirect
                         | Op::Result
                         | Op::CheckType
                         | Op::IsType

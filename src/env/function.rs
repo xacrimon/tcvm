@@ -64,7 +64,8 @@ pub struct Prototype<'gc> {
     #[cfg(jit)]
     pub(crate) jit: crate::dmm::Lock<Option<crate::jit::state::JitStateRef<'gc>>>,
     /// The fast entry of the function region at pc 0 while it is installed,
-    /// else 0: compiled callers branch to it with `blr`.
+    /// else `abi::direct_miss`, which runs the call in a level: compiled
+    /// callers branch to it untested.
     #[cfg(jit)]
     #[collect(require_static)]
     pub(crate) jit_fast: Cell<usize>,
@@ -920,6 +921,12 @@ impl<'gc> Function<'gc> {
     pub(crate) fn from_inner(g: Gc<'gc, FunctionKind<'gc>>) -> Self {
         Function(g)
     }
+}
+
+/// What `Prototype::jit_fast` holds while the prototype has no region.
+#[cfg(jit)]
+pub(crate) fn no_fast_entry() -> usize {
+    crate::jit::tail_miss()
 }
 
 #[cfg(test)]

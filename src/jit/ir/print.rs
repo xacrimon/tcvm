@@ -205,6 +205,9 @@ impl Graph {
             | Op::CallEntry
             | Op::CallDirect
             | Op::CallLevel
+            | Op::TailCall
+            | Op::TailEntry
+            | Op::TailDirect
             | Op::Result
             | Op::CheckType
             | Op::IsType

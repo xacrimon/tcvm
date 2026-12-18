@@ -13,7 +13,7 @@
 
 use super::emit::{Emitter, Join};
 use super::fields::Field;
-use super::ops::{Cc, Op};
+use super::ops::{Cc, Heaps, Op};
 use super::sites::{CallSite, Known, KnownLua};
 use super::types::{Rep, TypeSet};
 use super::{Inst, Val};
@@ -107,7 +107,7 @@ impl Emitter {
             Known::Lua(k) if !k.vararg => {
                 self.header(&p, Field::HdrCell, cell);
                 let proto = self.k64(Rep::Ptr, k.proto);
-                self.call_fast(&p, proto, &mut on, &mut slow);
+                self.call_fast(&p, proto, &mut on);
             }
             Known::Lua(_) => self.leave(&mut slow, []),
             Known::None => self.call_unknown(&p, callee, &mut on, &mut slow),
@@ -187,7 +187,7 @@ impl Emitter {
         let (lua, other) = self.fork(fixed, false, false);
         if self.arm(lua) {
             let proto = self.load(Field::FnProto, f, 0);
-            self.call_fast(p, proto, on, slow);
+            self.call_fast(p, proto, on);
         }
         if self.arm(other) {
             // A vararg Lua function (1) goes to the level; a native, whose
@@ -202,18 +202,104 @@ impl Emitter {
         }
     }
 
-    /// The call of `proto`'s fast entry, `slow` where it has none.
-    fn call_fast(&mut self, p: &Parts, proto: Val, on: &mut Join<3>, slow: &mut Join<0>) {
+    /// The call of `proto`'s fast entry: never null, as a prototype without
+    /// a region has `abi::direct_miss` there, which goes on in a level.
+    fn call_fast(&mut self, p: &Parts, proto: Val, on: &mut Join<3>) {
         let entry = self.load(Field::ProtoFast, proto, 0);
-        let null = self.k64(Rep::I64, 0);
-        let has = self.cmp(Op::Cmp, Cc::Ne, entry, null);
-        let fast = self.fork_or_leave(has, false, slow, []);
-        if self.arm(fast) {
-            let flags = self.k64(Rep::I64, 0);
-            self.header(p, Field::HdrRet, flags);
-            let r = self.call_entry(p, entry);
-            self.leave(on, r);
+        let flags = self.k64(Rep::I64, 0);
+        self.header(p, Field::HdrRet, flags);
+        let r = self.call_entry(p, entry);
+        self.leave(on, r);
+    }
+
+    /// A tail call's rewrite: the callee's parameters laid out in the
+    /// frame's own place, word 0 its cell, and on to its entry. Nothing here
+    /// can fail: the stores overwrite the registers a leave would restore.
+    pub(super) fn tail_rewrite(&mut self, i: &Inst) -> Val {
+        let site = self.sites.calls[i.aux as usize];
+        let run: Vec<Val> = self.g.run(i.a, i.b).iter().map(|&x| Val(x)).collect();
+        let (callee, args) = (run[0], &run[1..]);
+        let base = self.emit(Op::Base, Rep::Ptr, 0, 0, 0, 0);
+        let known = match site.known {
+            Known::Lua(k) if !k.vararg => Some(k),
+            Known::None => None,
+            _ => crate::jit::bug!("a tail call of {:?}", site.known),
+        };
+        let cell = match known {
+            Some(KnownLua { cell: c, .. }) if c != 0 => self.k64(Rep::Ptr, c),
+            _ => self.unboxed(callee, TypeSet::FUN),
+        };
+        if let Some(k) = known
+            && site.b != 0
+            && (k.params <= abi::REG_ARGS
+                || args.len() >= k.params as usize
+                || k.params as u32 <= self.slots)
+        {
+            let nil = self.k64(Rep::Val, Value::nil().to_raw());
+            let mut regs = Vec::with_capacity(abi::REG_ARGS as usize);
+            for j in 0..k.params as usize {
+                let v = args.get(j).copied().unwrap_or(nil);
+                if j < abi::REG_ARGS as usize {
+                    regs.push(v.0);
+                } else {
+                    self.emit(Op::SlotStore, Rep::None, j as u16, v.0, 0, 0);
+                }
+            }
+            self.emit(
+                Op::Store,
+                Rep::None,
+                Field::FrameCell as u16,
+                base.0,
+                cell.0,
+                0,
+            );
+            let at = self.g.extra.len() as u32;
+            let n = regs.len() as u32;
+            self.g.extra.extend(regs);
+            return self.emit(Op::TailDirect, Rep::None, i.aux, at, n, 0);
         }
+        for (j, &v) in args.iter().enumerate() {
+            self.emit(Op::SlotStore, Rep::None, j as u16, v.0, 0, 0);
+        }
+        self.emit(
+            Op::Store,
+            Rep::None,
+            Field::FrameCell as u16,
+            base.0,
+            cell.0,
+            0,
+        );
+        let proto = match known {
+            Some(k) => self.k64(Rep::Ptr, k.proto),
+            None => self.load(Field::FnProto, cell, 0),
+        };
+        let entry = self.load(Field::ProtoFast, proto, 0);
+        if site.b != 0 {
+            let count = self.k64(Rep::I64, args.len() as u64);
+            return self.emit(Op::TailEntry, Rep::None, 0, entry.0, count.0, 0);
+        }
+        // The arguments up to `top` are in their slots, above where they
+        // go: an ascending copy. Everything else is read before it.
+        let from = site.a as u32 + HDR as u32;
+        let count = self.count_to_top(base, from);
+        let shift = self.k64(Rep::I64, from as u64);
+        let one = self.k64(Rep::I64, 1);
+        let first = self.k64(Rep::I64, args.len() as u64);
+        let item = Field::StackItem as u16;
+        let (lp, [at]) = self.loop_open(Heaps::SLOT | Heaps::FRAME, Val(i.c), [first]);
+        let more = self.cmp(Op::Cmp, Cc::Lt, at, count);
+        let (body, done) = self.fork(more, false, false);
+        if self.arm(body) {
+            let src = self.op2(Op::Add, Rep::I64, at, shift);
+            let v = self.emit(Op::LoadIdx, Rep::Val, item, base.0, src.0, u32::MAX);
+            self.emit(Op::StoreIdx, Rep::None, item, base.0, at.0, v.0);
+            let next = self.op2(Op::Add, Rep::I64, at, one);
+            self.loop_back(lp, [next]);
+        }
+        if self.arm(done) {
+            return self.emit(Op::TailEntry, Rep::None, 0, entry.0, count.0, 0);
+        }
+        Val::NONE
     }
 
     /// The call of a native: every one's entry is the adapter, which writes

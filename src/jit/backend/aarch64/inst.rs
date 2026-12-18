@@ -104,6 +104,11 @@ static DIRECT_PINS: Pins = Pins {
     defs: &RESULTS,
     uses: &PARAMS,
 };
+/// `TailDirect`'s: the callee's first parameters.
+static TAIL_PINS: Pins = Pins {
+    defs: &[],
+    uses: &PARAMS,
+};
 /// `Entry`'s: the first parameters, as the register entry has them.
 static PARAM_PINS: Pins = Pins {
     defs: &PARAMS,
@@ -261,6 +266,11 @@ mops! {
     // Frame close and return, with the first result, the count and the
     // pointer to the results.
     Ret       [RET0 RET1 RET2] None None Fall false true;
+    // Frame close and a branch: to the fast entry in the register with the
+    // count; and to the register entry of the prototype in the immediate, as
+    // `CallDirect`'s, with its first parameters.
+    TailEntry [U RET1 NO]      None None Fall false true;
+    TailDirect [IMM START LEN] TAIL_PINS None Fall false true;
 }
 
 impl MOp {
